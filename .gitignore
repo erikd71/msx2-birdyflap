@@ -1,0 +1,4 @@
+build/
+tests/build/
+tests/reports/*.txt
+tests/reports/debug.log

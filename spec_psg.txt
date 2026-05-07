@@ -1,0 +1,542 @@
+================================================================================
+PSG (Programmable Sound Generator) Hardware Reference
+================================================================================
+Version: 2.0 (Refactored)
+Target Chip: AY-3-8910 / YM2149 PSG
+Target Platform: MSX
+Language: Z80 Assembly
+
+================================================================================
+1. OVERVIEW
+================================================================================
+
+This document describes the PSG hardware layer (psg.asm) which provides
+low-level access to the AY-3-8910/YM2149 sound chip on MSX systems.
+
+For music and sound effects playback, use the Sound String Player (ssp.asm)
+which is documented in spec_ssp.txt.
+
+Hardware Architecture:
+- Chip: AY-3-8910 (or compatible YM2149)
+- Clock: 1.7897725 MHz (MSX standard, NTSC)
+- Channels: 3 square wave tone generators (A, B, C)
+- Noise: 1 noise generator (can mix with tone channels)
+- Volume: 16 levels per channel (0-15)
+- Envelope: Hardware envelope generator (shared across channels)
+- I/O Ports: 2 general-purpose I/O ports (A, B)
+
+================================================================================
+1.1 CODING CONVENTIONS
+================================================================================
+
+Label Naming:
+To prevent label conflicts across multiple assembly files, all local labels
+within a routine MUST include the routine name as a suffix.
+
+Correct:
+    PSG_Set_Frequency:
+        <code>
+    .write_regs_PSG_Set_Frequency:   ; Good - includes function name
+        <code>
+        djnz .write_regs_PSG_Set_Frequency
+
+Incorrect:
+    PSG_Set_Frequency:
+        <code>
+    .write_regs:                     ; Bad - generic name may conflict
+        <code>
+        djnz .write_regs
+
+This convention prevents assembler errors when generic labels like .loop,
+.done, .continue, .not_found are accidentally reused across files.
+
+================================================================================
+2. HARDWARE INTERFACE
+================================================================================
+
+2.1 PSG I/O Ports
+-----------------
+PSG_REG_PORT    = 0xA0    ; Register select port
+PSG_DATA_PORT   = 0xA1    ; Data write/read port
+
+Writing to PSG:
+1. Write register number (0-13) to PSG_REG_PORT (0xA0)
+2. Write data value to PSG_DATA_PORT (0xA1)
+
+Reading from PSG:
+1. Write register number (0-13) to PSG_REG_PORT (0xA0)
+2. Read data value from PSG_DATA_PORT (0xA1)
+
+Note: Reading is primarily used for I/O port access, not audio registers.
+
+2.2 PSG Registers (0-13)
+------------------------
+Register  Name              Description                    Bits
+--------  ----------------  -----------------------------  ----
+0         CH_A_FINE         Channel A frequency fine tune  8
+1         CH_A_COARSE       Channel A frequency coarse     4
+2         CH_B_FINE         Channel B frequency fine tune  8
+3         CH_B_COARSE       Channel B frequency coarse     4
+4         CH_C_FINE         Channel C frequency fine tune  8
+5         CH_C_COARSE       Channel C frequency coarse     4
+6         NOISE_FREQ        Noise generator frequency      5
+7         MIXER             Mixer control + I/O direction  8
+8         CH_A_VOL          Channel A volume/envelope      5
+9         CH_B_VOL          Channel B volume/envelope      5
+10        CH_C_VOL          Channel C volume/envelope      5
+11        ENV_FINE          Envelope period fine tune      8
+12        ENV_COARSE        Envelope period coarse tune    8
+13        ENV_SHAPE         Envelope shape control         4
+
+2.3 Register Details
+--------------------
+
+Registers 0-5: Tone Frequency (12-bit per channel)
+  Period = 1789773 / (16 * Desired_Frequency_Hz)
+  Fine register (0/2/4): Low 8 bits
+  Coarse register (1/3/5): High 4 bits (only bits 0-3 used)
+  
+  Example: Middle C (261.63 Hz) → Period = 428
+    Fine = 172 (0xAC)
+    Coarse = 1 (0x01)
+
+Register 6: Noise Frequency (5 bits)
+  Period = Clock / (16 * N * Frequency)
+  N = value in register 6 (0-31, only bits 0-4 used)
+  
+  Example: N=15 → ~1789773 / (16 * 15) = ~7457 Hz base frequency
+
+Register 7: MIXER (8 bits)
+  Bit 0: Channel A tone enable (0=on, 1=off)
+  Bit 1: Channel B tone enable (0=on, 1=off)
+  Bit 2: Channel C tone enable (0=on, 1=off)
+  Bit 3: Channel A noise enable (0=on, 1=off)
+  Bit 4: Channel B noise enable (0=on, 1=off)
+  Bit 5: Channel C noise enable (0=on, 1=off)
+  Bit 6: I/O port A direction (0=input, 1=output)
+  Bit 7: I/O port B direction (0=input, 1=output)
+
+  CRITICAL - MSX I/O PORT SAFETY:
+  Register 7 MUST always be written with bit pattern %10xxxxxx:
+  - Bit 7 = 1 (Port B as output)
+  - Bit 6 = 0 (Port A as input)
+  
+  This is the REQUIRED configuration for MSX systems. Joysticks and other
+  peripherals are connected to the PSG I/O ports. Other bit patterns may
+  cause hardware conflicts, data corruption, or trigger warnings in emulators.
+  
+  Safe mixer examples:
+    %10111000 (0xB8) = All tone channels on, all noise off
+    %10110001 (0xB1) = Tone on B/C, Noise on A
+    %10000111 (0x87) = All noise on, all tone off
+    %10111111 (0xBF) = All channels off (initialization default)
+
+Registers 8-10: Channel Volume (5 bits)
+  Bits 0-3: Volume level (0-15, 0=silent, 15=loudest)
+  Bit 4: Envelope mode (0=use bits 0-3, 1=use hardware envelope)
+  
+  Fixed volume mode (bit 4=0):
+    0b0VVVV where VVVV = 0-15
+    Example: 0b01111 (15) = maximum volume
+  
+  Envelope mode (bit 4=1):
+    0b1xxxx (bits 0-3 ignored)
+    Channel uses shape from envelope generator (registers 11-13)
+
+Registers 11-12: Envelope Period (16-bit)
+  Period = Clock / (256 * Desired_Frequency_Hz)
+  Fine register (11): Low 8 bits
+  Coarse register (12): High 8 bits
+  
+  Envelope frequency is typically much slower than tone frequency for
+  amplitude modulation effects (tremolo, fade in/out, etc.)
+
+Register 13: Envelope Shape (4 bits, bits 0-3)
+  Bits 0-3 select one of 16 envelope patterns:
+    0x00-0x03: \_____  (attack, then hold low)
+    0x04-0x07: /|||||  (attack, then hold high)
+    0x08:      \\\\\   (sawtooth down, repeating)
+    0x09:      \_____  (attack once, hold low)
+    0x0A:      \/\/\   (triangle repeating)
+    0x0B:      \‾‾‾‾  (attack, hold high)
+    0x0C:      /////   (sawtooth up, repeating)
+    0x0D:      /‾‾‾‾  (decay once, hold high)
+    0x0E:      /\/\/   (triangle repeating, inverted)
+    0x0F:      /____   (decay once, hold low)
+  
+  Writing to register 13 restarts the envelope generator from beginning.
+
+================================================================================
+3. API FUNCTIONS
+================================================================================
+
+3.1 PSG_Write
+-------------
+Purpose: Write a value to a PSG register
+Inputs:
+  A = PSG register number (0-13)
+  E = Data value to write
+Outputs: None
+Preserves: BC, HL
+Modifies: A
+Example:
+    ld a, PSG_CH_A_VOL        ; Register 8
+    ld e, 12                  ; Volume = 12
+    call PSG_Write
+
+3.2 PSG_Init
+------------
+Purpose: Initialize PSG hardware to safe default state
+Inputs: None
+Outputs: None
+Preserves: BC, HL
+Modifies: A, E
+Algorithm:
+  1. Write 0xBF (%10111111) to register 7 (MIXER)
+     - Safe I/O port configuration (bit 7=1, bit 6=0)
+     - All tone and noise channels disabled
+  2. Write 0 to register 8 (Channel A volume)
+  3. Write 0 to register 9 (Channel B volume)
+  4. Write 0 to register 10 (Channel C volume)
+
+Note: Does NOT initialize Sound String Player - call SSP_Init separately.
+
+Example:
+    call PSG_Init             ; Initialize PSG hardware
+    call SSP_Init             ; Initialize Sound String Player
+
+3.3 PSG_Stop
+------------
+Purpose: Silence all PSG channels immediately
+Inputs: None
+Outputs: None
+Preserves: BC, HL
+Modifies: A, E
+Algorithm:
+  1. Write 0 to register 8 (Channel A volume)
+  2. Write 0 to register 9 (Channel B volume)
+  3. Write 0 to register 10 (Channel C volume)
+
+Note: Does not change frequency, mixer, or other settings - only mutes output.
+
+Example:
+    call PSG_Stop             ; Silence all channels
+
+================================================================================
+4. MUSICAL NOTE FREQUENCY TABLE
+================================================================================
+
+A complete chromatic scale of pre-calculated PSG frequency values is provided
+for musical composition. The table includes all 12 chromatic notes per octave
+from C1 to C8 (97 notes total).
+
+Each note has three constants defined:
+  - NOTE_xx       : Full 12-bit period value
+  - NOTE_xx_FINE  : Low byte for PSG fine tune register
+  - NOTE_xx_COARSE: High nibble for PSG coarse tune register
+
+Sharp/flat notes are named with 's' suffix (e.g., NOTE_Cs4 for C#4/Db4).
+
+Frequency Calculation:
+  Formula: Period = 1789773 / (16 * Frequency_Hz)
+  Example: Middle C (261.63 Hz) → Period = 428
+           Fine = 172, Coarse = 1
+
+Usage Example:
+    ld a, PSG_CH_A_FINE
+    ld e, NOTE_C4_FINE        ; Middle C fine tune
+    call PSG_Write
+    ld a, PSG_CH_A_COARSE
+    ld e, NOTE_C4_COARSE      ; Middle C coarse tune
+    call PSG_Write
+    ld a, PSG_CH_A_VOL
+    ld e, 12                  ; Volume = 12
+    call PSG_Write
+    ld a, PSG_MIXER
+    ld e, %10111110           ; Enable tone A only
+    call PSG_Write
+
+Complete Note List:
+  Octave 1: C1, Cs1, D1, Ds1, E1, F1, Fs1, G1, Gs1, A1, As1, B1
+  Octave 2: C2, Cs2, D2, Ds2, E2, F2, Fs2, G2, Gs2, A2, As2, B2
+  Octave 3: C3, Cs3, D3, Ds3, E3, F3, Fs3, G3, Gs3, A3, As3, B3
+  Octave 4: C4 (Middle C), Cs4, D4, Ds4, E4, F4, Fs4, G4, Gs4, A4, As4, B4
+  Octave 5: C5, Cs5, D5, Ds5, E5, F5, Fs5, G5, Gs5, A5, As5, B5
+  Octave 6: C6, Cs6, D6, Ds6, E6, F6, Fs6, G6, Gs6, A6, As6, B6
+  Octave 7: C7, Cs7, D7, Ds7, E7, F7, Fs7, G7, Gs7, A7, As7, B7
+  Octave 8: C8
+
+Special Constant:
+  NOTE_REST = 0 (not typically used - prefer setting volume to 0)
+
+Frequency Reference Table (selected notes):
+  Note   Frequency   Period   Fine   Coarse
+  ----   ---------   ------   ----   ------
+  C1     32.70 Hz    3420     92     13
+  C2     65.41 Hz    1710     174    6
+  C3     130.81 Hz   855      87     3
+  C4     261.63 Hz   428      172    1     (Middle C)
+  C5     523.25 Hz   214      214    0
+  C6     1046.50 Hz  107      107    0
+  C7     2093.00 Hz  54       54     0
+  C8     4186.01 Hz  27       27     0
+  
+  A4     440.00 Hz   254      254    0     (Concert pitch)
+  A5     880.00 Hz   127      127    0
+
+================================================================================
+5. DIRECT HARDWARE USAGE
+================================================================================
+
+For applications that need direct PSG control (e.g., real-time synthesis,
+speech experiments, custom effects), use PSG_Write() directly without the
+Sound String Player.
+
+5.1 Basic Tone Generation
+--------------------------
+    ; Play Middle C on Channel A
+    call PSG_Init             ; Initialize hardware
+    
+    ld a, PSG_CH_A_FINE
+    ld e, NOTE_C4_FINE
+    call PSG_Write
+    
+    ld a, PSG_CH_A_COARSE
+    ld e, NOTE_C4_COARSE
+    call PSG_Write
+    
+    ld a, PSG_CH_A_VOL
+    ld e, 12
+    call PSG_Write
+    
+    ld a, PSG_MIXER
+    ld e, %10111110           ; Enable tone A only
+    call PSG_Write
+
+5.2 Noise Generation
+---------------------
+    ; Generate white noise on Channel C
+    ld a, PSG_NOISE_FREQ
+    ld e, 15                  ; Noise frequency
+    call PSG_Write
+    
+    ld a, PSG_CH_C_VOL
+    ld e, 10
+    call PSG_Write
+    
+    ld a, PSG_MIXER
+    ld e, %10011011           ; Enable noise C only
+    call PSG_Write
+
+5.3 Real-Time Frequency Modulation
+-----------------------------------
+    ; Vibrato effect - call from VBLANK or main loop
+Vibrato:
+    ld a, (VibratoPhase)
+    inc a
+    and 31                    ; 0-31 phase
+    ld (VibratoPhase), a
+    
+    ; Look up sine table value for vibrato depth
+    ld hl, SineTable
+    ld d, 0
+    ld e, a
+    add hl, de
+    ld a, (hl)                ; Get vibrato offset
+    
+    ; Add offset to base frequency
+    ld hl, (BaseFrequency)
+    ld e, a
+    add hl, de
+    
+    ; Write modulated frequency to PSG
+    ld a, PSG_CH_A_FINE
+    ld e, l
+    call PSG_Write
+    ld a, PSG_CH_A_COARSE
+    ld e, h
+    call PSG_Write
+    ret
+
+VibratoPhase: db 0
+BaseFrequency: dw NOTE_C4
+SineTable: db 0, 1, 2, 3, 4, 5, 6, 7, 8, 7, 6, 5, 4, 3, 2, 1
+           db 0, -1, -2, -3, -4, -5, -6, -7, -8, -7, -6, -5, -4, -3, -2, -1
+
+5.4 Envelope Effects
+--------------------
+    ; Tremolo using hardware envelope
+    ld a, PSG_ENV_FINE
+    ld e, 50                  ; Envelope period (low)
+    call PSG_Write
+    
+    ld a, PSG_ENV_COARSE
+    ld e, 0                   ; Envelope period (high)
+    call PSG_Write
+    
+    ld a, PSG_ENV_SHAPE
+    ld e, $0A                 ; Triangle wave repeating
+    call PSG_Write
+    
+    ld a, PSG_CH_A_VOL
+    ld e, %00010000           ; Enable envelope mode (bit 4=1)
+    call PSG_Write
+    
+    ld a, PSG_CH_A_FINE
+    ld e, NOTE_C4_FINE
+    call PSG_Write
+    
+    ld a, PSG_CH_A_COARSE
+    ld e, NOTE_C4_COARSE
+    call PSG_Write
+    
+    ld a, PSG_MIXER
+    ld e, %10111110           ; Enable tone A only
+    call PSG_Write
+
+================================================================================
+6. INTEGRATION WITH SOUND STRING PLAYER
+================================================================================
+
+The PSG hardware layer (psg.asm) is designed to work seamlessly with the
+Sound String Player (ssp.asm). Both modules are required for typical game
+audio:
+
+Initialization Sequence:
+    call PSG_Init             ; Initialize PSG hardware first
+    call SSP_Init             ; Then initialize Sound String Player
+
+Main Loop:
+    VBLANK:
+        call SSP_Update_SoundString  ; SSP calls PSG_Write internally
+        ret
+
+Direct PSG access can coexist with SSP if channels are carefully managed:
+- SSP writes to PSG registers every frame for active channels
+- Direct PSG_Write calls will be overwritten on next SSP update
+- Solution: Use separate channels for SSP and direct control, or
+  pause SSP playback when using direct control
+
+Example - Hybrid Usage:
+    ; Background music on SSP channels 0-2
+    ld a, 0
+    ld hl, Music_ChannelA
+    call SSP_Start_SoundString
+    
+    ; Direct control for real-time pitch sweep (not using SSP)
+    ; Must write on every frame to maintain control
+Sweep:
+    ld hl, (CurrentPitch)
+    inc hl
+    ld (CurrentPitch), hl
+    ld a, PSG_CH_C_FINE
+    ld e, l
+    call PSG_Write
+    ld a, PSG_CH_C_COARSE
+    ld e, h
+    call PSG_Write
+    ret
+
+CurrentPitch: dw NOTE_C3
+
+================================================================================
+7. HARDWARE LIMITATIONS AND CONSIDERATIONS
+================================================================================
+
+7.1 Square Wave Harmonics
+--------------------------
+PSG tone channels generate pure square waves with very strong odd harmonics
+(3rd, 5th, 7th, etc.). This gives PSG sound its characteristic "chiptune"
+quality but makes it unsuitable for realistic instrument emulation or
+intelligible speech synthesis without external processing.
+
+For speech synthesis, consider offline processing:
+- Analyze WAV files using FFT to extract frequency peaks per frame
+- Generate SSP sound strings that approximate the formants
+- Reference: SMS Power "Talking PSG" proof-of-concept
+
+7.2 Volume Resolution
+----------------------
+Only 16 volume levels (0-15) are available. Smooth fades require careful
+timing and may exhibit audible stepping artifacts.
+
+7.3 Frequency Range
+-------------------
+Tone generators:
+  Minimum period: 1 (highest pitch, ~111.86 kHz / 16 = ~6991 Hz)
+  Maximum period: 4095 (lowest pitch, ~27.3 Hz)
+  Practical range: C1 (32.7 Hz) to C8 (4186 Hz)
+
+Noise generator:
+  Adjustable via NOISE_FREQ register (5-bit, 0-31)
+  Lower values = higher pitch (whiter noise)
+  Higher values = lower pitch (rumble)
+
+7.4 Clock Accuracy
+------------------
+MSX PSG clock is 1.7897725 MHz (NTSC standard).
+PAL systems may have slightly different clock (1.7734475 MHz), causing
+~0.9% pitch shift. Consider separate note tables for PAL if accuracy critical.
+
+7.5 I/O Port Usage
+------------------
+The PSG's I/O ports (accessed via registers 14-15 for data, register 7 for
+direction) are used on MSX for joystick input and other peripherals.
+NEVER write to registers 14-15 or change bits 6-7 of register 7 unless you
+fully understand the MSX hardware architecture.
+
+Violation of I/O port rules may cause:
+- Joystick malfunction
+- Data corruption in external peripherals
+- Hardware damage in extreme cases
+- OpenMSX emulator warnings
+
+Safe practice: Always use %10xxxxxx pattern for register 7.
+
+================================================================================
+8. TROUBLESHOOTING
+================================================================================
+
+Problem: No sound output
+  Solution: Check PSG_Init was called, check MIXER register enables channels,
+            check volume registers are non-zero
+
+Problem: OpenMSX warns "unsafe I/O access"
+  Solution: Verify all MIXER writes use %10xxxxxx bit pattern
+
+Problem: Sound cuts out when joystick moved
+  Solution: I/O port conflict - fix MIXER register bit 6-7 configuration
+
+Problem: Pitch sounds wrong
+  Solution: Verify correct FINE/COARSE byte order, check NOTE_xx constants
+
+Problem: Envelope doesn't work
+  Solution: Ensure volume register bit 4=1 for envelope mode, verify
+            envelope shape register (13) was written to trigger envelope
+
+Problem: Clicking/popping on note changes
+  Solution: Set volume to 0 before changing frequency dramatically, or
+            use gradual pitch sweeps
+
+================================================================================
+9. VERSION HISTORY
+================================================================================
+
+Version 2.0 (2026)
+  - Refactored from combined PSG Sound String Player
+  - Separated hardware layer (psg.asm) from sequencer (ssp.asm)
+  - Removed sound string player functionality (moved to ssp.asm)
+  - Simplified to three core functions: PSG_Init, PSG_Write, PSG_Stop
+  - Added comprehensive hardware reference documentation
+  - Maintained note frequency table for direct usage
+
+Version 1.0 (2025)
+  - Initial implementation (combined hardware + sound string player)
+  - Included in psg.asm with all playback logic
+  - 8-channel sound string system with control bytes
+
+================================================================================
+END OF PSG HARDWARE REFERENCE
+================================================================================
+For sound/music sequencing, see spec_ssp.txt (Sound String Player)
+================================================================================

@@ -1,0 +1,864 @@
+================================================================================
+SSP (Sound String Player) - Technical Specification
+================================================================================
+Version: 2.0 (Refactored from PSG Sound String Player 1.0)
+Target Platform: MSX (requires PSG hardware layer - psg.asm)
+Language: Z80 Assembly
+
+================================================================================
+1. OVERVIEW
+================================================================================
+
+The Sound String Player (SSP) is a lightweight music/sound effects sequencer
+for MSX that allows defining audio as data strings. The system processes these
+strings frame-by-frame during VBLANK interrupts, enabling timed audio playback
+without blocking game logic.
+
+Key Features:
+- Audio defined as byte arrays (register/data pairs + control bytes)
+- 8 virtual channels (can multiplex 3 PSG hardware channels)
+- Frame-accurate timing control (60fps NTSC)
+- Sub-sound-strings with 4-level call stack
+- Jump/loop control (GOTO)
+- Non-blocking playback
+- Minimal RAM usage (120 bytes for 8 channels)
+
+Architectural Note:
+SSP is hardware-agnostic. It outputs PSG register writes via PSG_Write(),
+enabling future support for other sound chips (e.g., Konami SCC) by swapping
+the hardware layer while keeping the same sound string format.
+
+================================================================================
+1.1 CODING CONVENTIONS
+================================================================================
+
+Label Naming:
+To prevent label conflicts across multiple assembly files, all local labels
+within a routine MUST include the routine name as a suffix.
+
+Correct:
+    SSP_Process:
+        <code>
+    .next_channel_SSP_Process:   ; Good - includes function name
+        <code>
+        djnz .next_channel_SSP_Process
+
+Incorrect:
+    SSP_Process:
+        <code>
+    .next_channel:               ; Bad - generic name may conflict
+        <code>
+        djnz .next_channel
+
+This convention prevents assembler errors when generic labels like .loop,
+.done, .continue, .not_found are accidentally reused across files.
+
+================================================================================
+2. SOUND STRING FORMAT
+================================================================================
+
+A sound string is a sequence of bytes stored in ROM or RAM that describes
+hardware register writes and timing control.
+
+IMPORTANT: FRAME-BASED PROCESSING MODEL
+
+The SSP uses a "burst processing" model:
+- Each frame (1/60 second), the SSP processes ALL pending opcodes for each channel
+- Processing continues until a WAIT condition is encountered:
+  * SSP_CTRL_WAIT command (causes channel to wait N frames)
+  * Channel becomes IDLE (SSP_CTRL_END with empty call stack)
+  * Channel already waiting (WAIT countdown > 0)
+- Hardware opcodes (PSG, SCC, PPI) execute instantly in the same frame
+- Control flow opcodes (GOTO, CALL, END) also execute instantly
+- ONLY wait commands consume frame time
+
+This means multiple register writes happen in the same frame:
+  Frame 1: Execute ALL opcodes until hitting _FRAME → Wait 1 frame
+  Frame 2: Execute ALL opcodes until hitting next _FRAME → Wait 1 frame
+  etc.
+
+2.1 Register/Data Pairs
+-----------------------
+When a byte value is 0-15 (< 16):
+- The byte represents a PSG register number
+- The NEXT byte contains the data value to write to that register  
+- Both bytes are consumed, and reg/data pair is written to PSG immediately
+- Processing continues to next opcode in SAME FRAME
+
+Example:
+  db 8, 12        ; Write 12 to register 8 (Channel A volume = 12)
+  db 0, 50        ; Write 50 to register 0 (Channel A fine freq = 50) 
+  db 1, 0         ; Write 0 to register 1 (Channel A coarse freq = 0)
+  db _FRAME       ; ← ALL above writes happen in Frame 1, then wait
+
+PSG Register Reference (see spec_psg.txt for complete details):
+  0-1:   Channel A frequency (fine, coarse)
+  2-3:   Channel B frequency (fine, coarse)
+  4-5:   Channel C frequency (fine, coarse)
+  6:     Noise frequency
+  7:     Mixer control (tone/noise enable)
+  8-10:  Channel volumes (A, B, C)
+  11-13: Envelope (fine, coarse, shape)
+
+2.2 Hardware Extension Bytes
+-----------------------------
+
+Control Byte: SSP_PPI_CLICK = 0x40 (%01000000)
+  Purpose: Toggle MSX PPI keyclick bit for percussion transients
+  Behavior:
+  - Executes immediately, no additional bytes consumed
+  - Toggles PPI Port C bit 7 (keyclick speaker)  
+  - Creates sharp attack transient for drum sounds
+  - Processing continues to next opcode in SAME FRAME
+  
+  Example - Enhanced kick drum with click transient:
+    SubString_Kick:
+        db SSP_PPI_CLICK          ; Sharp attack  
+        db PSG_CH_A_FINE, NOTE_C1_FINE
+        db PSG_CH_A_COARSE, NOTE_C1_COARSE
+        db PSG_CH_A_VOL, 15       ; Maximum volume
+        db %10000000              ; ← ALL above happen in Frame 1, then wait
+        db SSP_PPI_CLICK          ; Turn off click
+        db PSG_CH_A_VOL, 10       ; Decay
+        db %10000000
+        db PSG_CH_A_VOL, 0        ; Silence
+        db SSP_CTRL_END
+  
+  Technical note: PPI keyclick generates ~6ms click pulse (audible ~800Hz)
+  Use case: Adds percussive "snap" to drums, especially kicks and snares
+
+2.3 SCC (Konami Sound Creative Chip) Extension Bytes
+-----------------------------------------------------
+
+SCC Waveform Opcodes: SSP_SCC_WAVE_1 through SSP_SCC_WAVE_45 (0x10-0x13)
+  Purpose: Load 32-byte waveform data into SCC waveform slots
+  Format: opcode, pointer_low, pointer_high
+  
+  Opcodes:
+    0x10 (SSP_SCC_WAVE_1):  Waveform slot 0 (independent) [opcode named _1 for user clarity]
+    0x11 (SSP_SCC_WAVE_2):  Waveform slot 1 (independent) [opcode named _2 for user clarity]
+    0x12 (SSP_SCC_WAVE_3):  Waveform slot 2 (independent) [opcode named _3 for user clarity]
+    0x13 (SSP_SCC_WAVE_45): Waveform slot 3 (SHARED by channels 3 AND 4) [opcode named _45 for user clarity]
+  
+  Behavior:
+  - Reads 16-bit pointer (little-endian: low byte, high byte)
+  - Pointer references 32 bytes of signed 8-bit waveform data
+  - Calls SCC_Set_Waveform(slot 0-3) to load waveform into SCC
+  - Allows waveform reuse (define once, reference multiple times)
+  - Executes immediately and processing continues in same frame
+  
+  Note: Opcode names use 1-based numbering for user convenience (SSP_SCC_WAVE_1 = "Channel 1's waveform"),
+        but the underlying SCC API uses 0-indexed slots (0-3) internally.
+  
+  Example:
+    ; Define waveform data once
+    Waveform_Lead:
+        db $00,$19,$31,$48,$5A,$6A,$77,$7F
+        db $7F,$77,$6A,$5A,$48,$31,$19,$00
+        db $00,$E7,$CF,$B8,$A6,$96,$89,$81
+        db $81,$89,$96,$A6,$B8,$CF,$E7,$00
+    
+    ; Use in sound string
+    SoundString_Lead:
+        db SSP_SCC_WAVE_1
+        dw Waveform_Lead                ; 16-bit pointer
+        db SSP_SCC_FREQ_1, NOTE_A4_FINE, NOTE_A4_COARSE
+        db SSP_SCC_VOL_1, 15            ; ← ALL above execute in Frame 1
+        db SSP_CTRL_WAIT, 60            ; ← Then wait 60 frames
+        db SSP_CTRL_END
+
+SCC Frequency Opcodes: SSP_SCC_FREQ_1 through SSP_SCC_FREQ_5 (0x14-0x18)
+  Purpose: Set frequency (pitch) for SCC channels
+  Format: opcode, fine_byte, coarse_byte
+  
+  Opcodes:
+    0x14 (SSP_SCC_FREQ_1): Channel 0 frequency [opcode named _1 for user clarity]
+    0x15 (SSP_SCC_FREQ_2): Channel 1 frequency [opcode named _2 for user clarity]
+    0x16 (SSP_SCC_FREQ_3): Channel 2 frequency [opcode named _3 for user clarity]
+    0x17 (SSP_SCC_FREQ_4): Channel 3 frequency [opcode named _4 for user clarity]
+    0x18 (SSP_SCC_FREQ_5): Channel 4 frequency [opcode named _5 for user clarity]
+  
+  Behavior:
+  - Reads 2 bytes: fine (bits 0-7), coarse (bits 8-11, upper 4 bits ignored)
+  - 12-bit frequency period (lower = higher pitch)
+  - Uses SAME formula as PSG: Period = 111860.8 / Frequency
+  - Executes immediately and processing continues in same frame
+  - PSG note constants (NOTE_C4_FINE, NOTE_C4_COARSE) work directly!
+  - Calls SCC_Set_Frequency(channel 0-4) internally
+  
+  Note: Opcode names use 1-based numbering for user convenience (SSP_SCC_FREQ_1 = "Channel 1"),
+        but the underlying SCC API uses 0-indexed channels (0-4) internally.
+  
+  Example:
+    db SSP_SCC_FREQ_1, NOTE_C5_FINE, NOTE_C5_COARSE  ; Channel 1 = C5
+    db SSP_SCC_FREQ_2, NOTE_E5_FINE, NOTE_E5_COARSE  ; Channel 2 = E5
+    db SSP_SCC_FREQ_3, NOTE_G5_FINE, NOTE_G5_COARSE  ; Channel 3 = G5
+
+SCC Volume Opcodes: SSP_SCC_VOL_1 through SSP_SCC_VOL_5 (0x19-0x1D)
+  Purpose: Set volume for SCC channels
+  Format: opcode, volume_byte
+  
+  Opcodes:
+    0x19 (SSP_SCC_VOL_1): Channel 0 volume [opcode named _1 for user clarity]
+    0x1A (SSP_SCC_VOL_2): Channel 1 volume [opcode named _2 for user clarity]
+    0x1B (SSP_SCC_VOL_3): Channel 2 volume [opcode named _3 for user clarity]
+    0x1C (SSP_SCC_VOL_4): Channel 3 volume [opcode named _4 for user clarity]
+    0x1D (SSP_SCC_VOL_5): Channel 4 volume [opcode named _5 for user clarity]
+  
+  Behavior:
+  - Reads 1 byte: volume value 0-15 (bits 4-7 ignored)
+  - 0 = silent, 15 = maximum volume
+  - Calls SCC_Set_Volume(channel 0-4, volume) internally
+  - Executes immediately and processing continues in same frame
+  
+  Note: Opcode names use 1-based numbering for user convenience (SSP_SCC_VOL_1 = "Channel 1's volume"),
+        but the underlying SCC API uses 0-indexed channels (0-4) internally.
+  
+  Example - SCC bass with volume changes:
+    db SSP_SCC_VOL_1, 15
+    db SSP_SCC_VOL_2, 10
+    db SSP_SCC_VOL_3, 5         ; ← ALL volume changes in Frame 1  
+    db SSP_CTRL_WAIT, 10        ; ← Then wait 10 frames
+    db SSP_SCC_VOL_1, 0         ; ← Execute in Frame 11
+
+2.3.1 SCC Orchestration Opcodes ($D0-$DF)
+------------------------------------------
+
+The SCC Orchestration opcodes provide advanced waveform morphing capabilities:
+- One-shot morphing: Execute morph immediately
+- Auto-morphing: Background morphing with speed control (requires SCC_Update)
+
+These opcodes affect the 4 waveform slots (0-3):
+- Slot 0: Used by channel 0 (SCC voice 1)
+- Slot 1: Used by channel 1 (SCC voice 2)
+- Slot 2: Used by channel 2 (SCC voice 3)
+- Slot 3: Used by channels 3-4 (SCC voices 4-5, shared waveform)
+
+SCC Waveform Morph Opcodes: SSP_SCC_MORPH_1 through SSP_SCC_MORPH_45 (0xD0-0xD3)
+  Purpose: One-shot morph current waveform toward target waveform (1 step)
+  Format: opcode, target_ptr_low, target_ptr_high
+  
+  Opcodes:
+    0xD0 (SSP_SCC_MORPH_1): Morph waveform slot 0 (channel 0)
+    0xD1 (SSP_SCC_MORPH_2): Morph waveform slot 1 (channel 1)
+    0xD2 (SSP_SCC_MORPH_3): Morph waveform slot 2 (channel 2)
+    0xD3 (SSP_SCC_MORPH_45): Morph waveform slot 3 (channels 3-4)
+  
+  Behavior:
+  - Reads 2 bytes: target waveform pointer (low byte, high byte)
+  - Calls SCC_Morph_Waveform(slot, target) once
+  - Advances each byte of current waveform ONE step toward target:
+    * If current[i] < target[i]: current[i]++
+    * If current[i] > target[i]: current[i]--
+    * If current[i] == target[i]: no change
+  - Executes immediately and processing continues in same frame
+  - Single morph step per call (use WAIT + MORPH loop for full morphs)
+  
+  Example - Manual morphing loop:
+    Waveform_Sine: db ...32 bytes...
+    Waveform_Square: db ...32 bytes...
+    
+    SoundString_MorphDemo:
+        db SSP_SCC_WAVE_1, LOW(Waveform_Sine), HIGH(Waveform_Sine)
+    .morph_loop:
+        db SSP_SCC_MORPH_1, LOW(Waveform_Square), HIGH(Waveform_Square)
+        db SSP_CTRL_WAIT, 0                         ; Wait 1 frame
+        ; Add conditional check here if needed
+        db SSP_CTRL_GOTO
+        dw .morph_loop
+
+SCC Auto-Morph Opcodes: SSP_SCC_AUTO_MORPH_1 through SSP_SCC_AUTO_MORPH_45 (0xD4-0xD7)
+  Purpose: Start background auto-morphing with speed control
+  Format: opcode, target_ptr_low, target_ptr_high, speed
+  
+  Opcodes:
+    0xD4 (SSP_SCC_AUTO_MORPH_1): Auto-morph waveform slot 0 (channel 0)
+    0xD5 (SSP_SCC_AUTO_MORPH_2): Auto-morph waveform slot 1 (channel 1)
+    0xD6 (SSP_SCC_AUTO_MORPH_3): Auto-morph waveform slot 2 (channel 2)
+    0xD7 (SSP_SCC_AUTO_MORPH_45): Auto-morph waveform slot 3 (channels 3-4)
+  
+  Behavior:
+  - Reads 3 bytes: target pointer (low, high), speed (0-255)
+  - Calls SCC_Start_Auto_Morph(slot, target, speed)
+  - Morphing happens in BACKGROUND via SCC_Update (called every frame)
+  - Speed parameter:
+    * 0 = morph every frame (fastest, ~60 steps/second)
+    * 1 = morph every 2 frames (~30 steps/second)
+    * N = morph every N+1 frames
+    * 255 = morph every 256 frames (slowest, ~4 steps/minute)
+  - Executes immediately (sets state), processing continues in same frame
+  - Morphing continues automatically until:
+    * Waveform matches target (auto-stops)
+    * SCC_Stop_Auto_Morph called explicitly
+    * SCC_Set_Waveform called (loads new waveform, stops auto-morph)
+    * SCC_Stop called (stops channel, clears all state)
+  
+  Performance:
+  - More efficient than manual WAIT+MORPH loops
+  - Reduces SSP opcode parsing overhead
+  - Allows other sound string operations while morphing
+  - Independent control per waveform slot
+  
+  Integration Requirements:
+  - SCC_Update MUST be called every frame (60Hz)
+  - Typically called from SSP_Update_SoundString
+  - See ssp.asm implementation for integration example
+  
+  Example - Auto-morphing with speed:
+    Waveform_Sine: db ...32 bytes...
+    Waveform_Triangle: db ...32 bytes...
+    Waveform_Square: db ...32 bytes...
+    
+    SoundString_AutoMorph:
+        ; Load initial waveform
+        db SSP_SCC_WAVE_1, LOW(Waveform_Sine), HIGH(Waveform_Sine)
+        db SSP_SCC_FREQ_1, NOTE_C4_FINE, NOTE_C4_COARSE
+        db SSP_SCC_VOL_1, 15
+        db SSP_CTRL_WAIT, 60                        ; Play for 1 second
+        
+        ; Start auto-morph to triangle (medium speed)
+        db SSP_SCC_AUTO_MORPH_1, LOW(Waveform_Triangle), HIGH(Waveform_Triangle), 4
+        db SSP_CTRL_WAIT, 120                       ; Morph over 2 seconds
+        
+        ; Start auto-morph to square (slow speed)
+        db SSP_SCC_AUTO_MORPH_1, LOW(Waveform_Square), HIGH(Waveform_Square), 10
+        db SSP_CTRL_WAIT, 180                       ; Morph over 3 seconds
+        db SSP_CTRL_END
+  
+  Convenience Macros:
+    The following macros provide preset speeds for common use cases:
+    
+    ; Custom speed (0-255)
+    SCC_CH_1_AUTO_MORPH(target_ptr, speed)
+    SCC_CH_2_AUTO_MORPH(target_ptr, speed)
+    SCC_CH_3_AUTO_MORPH(target_ptr, speed)
+    SCC_CH_45_AUTO_MORPH(target_ptr, speed)
+    
+    ; Fast preset (speed=0, every frame)
+    SCC_CH_1_AUTO_MORPH_FAST(target_ptr)
+    SCC_CH_2_AUTO_MORPH_FAST(target_ptr)
+    SCC_CH_3_AUTO_MORPH_FAST(target_ptr)
+    SCC_CH_45_AUTO_MORPH_FAST(target_ptr)
+    
+    ; Medium preset (speed=4, every 5 frames)
+    SCC_CH_1_AUTO_MORPH_MED(target_ptr)
+    SCC_CH_2_AUTO_MORPH_MED(target_ptr)
+    SCC_CH_3_AUTO_MORPH_MED(target_ptr)
+    SCC_CH_45_AUTO_MORPH_MED(target_ptr)
+    
+    ; Slow preset (speed=10, every 11 frames)
+    SCC_CH_1_AUTO_MORPH_SLOW(target_ptr)
+    SCC_CH_2_AUTO_MORPH_SLOW(target_ptr)
+    SCC_CH_3_AUTO_MORPH_SLOW(target_ptr)
+    SCC_CH_45_AUTO_MORPH_SLOW(target_ptr)
+  
+  Example using macros:
+    SoundString_MacroDemo:
+        db SSP_SCC_WAVE_1, LOW(Waveform_Sine), HIGH(Waveform_Sine)
+        SCC_CH_1_AUTO_MORPH_FAST(Waveform_Square)   ; Fast morph
+        db SSP_CTRL_WAIT, 60
+        SCC_CH_1_AUTO_MORPH_SLOW(Waveform_Sine)     ; Slow morph back
+        db SSP_CTRL_WAIT, 120
+        db SSP_CTRL_END
+
+Reserved SCC Orchestration Opcodes:
+  0xD8-0xDF: Reserved for future features (vibrato, envelopes, portamento, etc.)
+
+Reserved SCC Opcodes:
+  0x1E-0x1F: Reserved for future SCC features (channel enable, test mode, etc.)
+
+Notes:
+- SCC must be initialized (SCC_Detect, SCC_Init) before using SCC opcodes
+- If no SCC detected, SCC opcodes are silently ignored (no crash)
+- Waveform slots 0-2 are independent, slot 3 is shared by channels 3-4
+- SSP opcode names use 1-based numbering (_1 through _5) for user-friendly sound string authoring
+- Underlying SCC hardware API functions use 0-based indexing (channels 0-4, slots 0-3) for consistency with standard programming conventions
+- SCC channels 4-5 can play different notes/volumes with same waveform
+- All SCC operations execute instantly and continue processing
+
+Reserved Hardware Bytes:
+  0x20-0x3F: Reserved for future hardware extensions
+  0x41-0x7F: Reserved for extended hardware commands
+
+2.4 Control Bytes (>= 0x80)
+----------------------------
+
+IMPORTANT TIMING NOTE:
+Control flow opcodes (GOTO, CALL, END) do NOT consume processing frames.
+They execute instantly within the current frame and continue processing.
+ONLY wait opcodes consume frames.
+
+This means:
+- SSP_CTRL_GOTO: Jumps immediately, continues processing in same frame
+- SSP_CTRL_CALL: Calls immediately, continues processing sub-string in same frame  
+- SSP_CTRL_END: Returns immediately if stack not empty, continues in same frame
+- SSP_CTRL_WAIT: This is the ONLY control opcode that consumes frames
+
+Control Byte Format: SSP_CTRL_WAIT = 0b10nnnnnn (0x80-0xBF)
+  Purpose: Wait for frames (timing control)
+  Bits 0-5 (nnnnnn): Wait count (0-63)
+  
+  Behavior:
+  - nnnnnn = 0 (0x80): Wait until next frame (minimum 1 frame)
+  - nnnnnn = 1 (0x81): Wait 2 frames total
+  - nnnnnn = 2 (0x82): Wait 3 frames total
+  - nnnnnn = 63 (0xBF): Wait 64 frames total
+  
+  At 60fps: 1 frame ≈ 16.67ms, 64 frames ≈ 1.07 seconds
+
+Control Byte: SSP_CTRL_END = 0xFF
+  Purpose: End the sound string or return from sub-sound-string
+  Behavior: 
+  - If stack is empty: Stops playback, sets status to IDLE (consumes 1 frame)
+  - If stack has return address: Pop return address, continue IMMEDIATELY (0 frames)
+  
+  Example:
+    SoundString_Kick:
+        db 8, 15              ; Volume
+        db 0, 10              ; Pitch
+        db %10000000          ; Wait 1 frame
+        db 8, 0               ; Silence  
+        db SSP_CTRL_END       ; End (only consumes frame if stack empty)
+        
+Control Byte: SSP_CTRL_GOTO = 0xF0
+  Purpose: Jump to a specific address in the sound string
+  Behavior: 
+  - Read next 2 bytes as target address (low byte first, then high byte)
+  - Set PTR to the target address
+  - Continue processing IMMEDIATELY from that position (0 frames)
+  
+  Usage:
+    SoundString_Music:
+        db 8, 10              ; Frame 1: Set volume
+        db 0, 100             ; Frame 2: Set pitch
+        db %10001111          ; Frames 3-18: Wait 16 frames
+        ; ...intro section...
+    .loop:
+        db 8, 12              ; Frame 19: Set volume
+        db 0, 200             ; Frame 20: Set pitch  
+        db %10001111          ; Frames 21-36: Wait 16 frames
+        ; ...main loop...
+        db SSP_CTRL_GOTO      ; Frame 36: Jump (no extra frame!)
+        dw .loop              ; Loop restarts immediately at frame 37
+  
+  Use case: Looping music after intro, creating infinite loops, complex
+  branching sequences. Perfect timing - no timing drift from control flow.
+  
+  WARNING: Using SSP_CTRL_GOTO in a sub-sound-string to jump outside the
+  sub-string will corrupt the return stack. Only jump within the current
+  sound string context.
+
+Control Byte: SSP_CTRL_CALL = 0xF2
+  Purpose: Call a sub-sound-string (nested sound string)
+  Behavior:
+  - Read next 2 bytes as address (low byte first, then high byte)
+  - Push current PTR (return address) to stack
+  - Set PTR to the sub-sound-string address
+  - Continue execution IMMEDIATELY from sub-sound-string (0 frames)
+  - When sub-string encounters SSP_CTRL_END, pop stack and resume IMMEDIATELY
+  
+  Maximum nesting depth: 4 levels
+  Stack overflow protection: None (nesting beyond 4 levels will corrupt RAM)
+  
+  Example:
+    SoundString_Drums:
+        db SSP_CTRL_CALL
+        dw SubString_Kick     ; Play kick (executes immediately)
+        db %10000011          ; Wait 4 frames
+        db SSP_CTRL_CALL
+        dw SubString_Snare    ; Play snare (executes immediately)
+        db %10000011          ; Wait 4 frames
+        db SSP_CTRL_END       ; End
+        
+    SubString_Kick:
+        db 8, 15              ; Volume = 15
+        db 0, 10              ; Fine freq = 10
+        db %10000000          ; ← ALL above in 1 frame, then wait
+        db 8, 0               ; Volume = 0 (executes in Frame 2)
+        db SSP_CTRL_END       ; Return immediately
+        
+    SubString_Snare:
+        db 8, 12              ; Volume = 12
+        db 6, 20              ; Noise freq = 20
+        db 7, %10110001       ; Mixer enable
+        db %10000001          ; ← ALL above in 1 frame, then wait 2
+        db 8, 0               ; Volume = 0 (executes in Frame 3)  
+        db SSP_CTRL_END       ; Return immediately
+
+Execution Timeline Analysis:
+Frame 1: CALL SubString_Kick → execute db 8,15 + db 0,10 → hit wait → return
+Frame 2: Execute db 8,0 → hit END → return to main → wait 4 frames
+Frame 6: CALL SubString_Snare → execute 3 opcodes → hit wait → return  
+Frame 8: Execute db 8,0 → hit END → return to main → wait 4 frames
+Frame 12: Hit main END → channel becomes IDLE
+
+3.3 Timing Constants (Convenience Macros)
+-----------------------------------------
+Common wait values can be defined as constants:
+
+_FRAME       equ %10000000  ; Wait 1 frame
+_FRAME_2     equ %10000001  ; Wait 2 frames
+_FRAME_3     equ %10000010  ; Wait 3 frames
+_FRAME_4     equ %10000011  ; Wait 4 frames
+...
+_FRAME_16    equ %10001111  ; Wait 16 frames (quarter note at 240 BPM)
+_FRAME_32    equ %10011111  ; Wait 32 frames (half note at 240 BPM)
+_FRAME_64    equ %10111111  ; Wait 64 frames (whole note at 240 BPM)
+
+3.4 PSG Mixer Safety
+---------------------
+IMPORTANT: Register 7 (PSG_MIXER) should always use bit pattern %10xxxxxx:
+  - Bit 7 = 1 (Port B as output)
+  - Bit 6 = 0 (Port A as input)
+  
+This is the safe configuration for MSX systems where joysticks are connected
+to PSG I/O ports. SSP does NOT enforce this - you must write correct values.
+
+Example safe mixer values:
+  %10111000 (0xB8) = All tone channels on, all noise off
+  %10110001 (0xB1) = Tone on B/C, Noise on A
+  %10000111 (0x87) = All noise on, all tone off
+
+================================================================================
+3. API FUNCTIONS
+================================================================================
+
+3.1 SSP_Init
+------------
+Purpose: Initialize Sound String Player (clear all channel states)
+Input: None
+Output: None
+Preserves: BC, HL
+Notes: 
+  - Call ONCE at program startup
+  - Does NOT initialize PSG hardware - call PSG_Init separately
+  - Clears all 8 channels to IDLE status
+
+Example:
+    call PSG_Init     ; Initialize PSG hardware first
+    call SSP_Init     ; Then initialize SSP channels
+
+3.2 SSP_Start_SoundString
+--------------------------
+Purpose: Start playing a sound string on a channel
+Input: 
+  A = Channel number (0-7)
+  HL = Start address of sound string
+Output: None
+Preserves: All registers except inputs
+Notes:
+  - If channel is already playing, it will be restarted
+  - Channel state is reset (stack cleared, wait counter reset)
+  - Playback begins immediately on next SSP_Update_SoundString call
+
+Example:
+    ld a, 0                       ; Channel 0
+    ld hl, SoundString_Explosion
+    call SSP_Start_SoundString
+
+3.3 SSP_Update_SoundString
+---------------------------
+Purpose: Update all 8 sound string channels (call every frame)
+Input: None
+Output: None
+Preserves: AF, BC, DE, HL
+Notes:
+  - Call ONCE per frame during VBLANK (60fps)
+  - Processes all 8 channels in sequence
+  - Each channel processes register writes until WAIT encountered
+  - Channels in WAITING state decrement wait counter
+
+Example (VBLANK handler):
+    VBLANK:
+        ; ...VBLANK setup...
+        call SSP_Update_SoundString
+        ; ...other per-frame updates...
+        ret
+
+3.4 SSP_Stop_SoundString
+-------------------------
+Purpose: Stop sound string playback on one or all channels
+Input: A = Channel number (0-7), or 0xFF to stop all
+Output: None
+Preserves: All registers except A
+Notes:
+  - Sets channel status to IDLE
+  - Clears call stack
+  - If A=0xFF, also calls PSG_Stop to silence hardware
+
+Example:
+    ld a, 4                       ; Stop channel 4
+    call SSP_Stop_SoundString
+    
+    ld a, 0xFF                    ; Stop all channels
+    call SSP_Stop_SoundString
+
+================================================================================
+4. RAM LAYOUT
+================================================================================
+
+SSP uses 120 bytes of RAM starting at SSP_RAM_BASE (default: 0xE000).
+Layout: 8 channels × 15 bytes each
+
+Each channel structure (15 bytes):
+  Offset  Size  Name         Description
+  ------  ----  -----------  -----------------------------------------------
+  +0      1     STATUS       0=IDLE, 1=PLAYING, 2=WAITING
+  +1      2     PTR          Current read pointer in sound string (16-bit)
+  +3      2     START        Start address of sound string (for reference)
+  +5      1     WAIT_COUNT   Frame counter for waits (0-63)
+  +6      1     STACK_PTR    Sub-string call stack depth (0-4)
+  +7      8     STACK        Return addresses for sub-strings (4 × 2 bytes)
+
+Channel State Machine:
+  IDLE (0):
+    - Not playing
+    - SSP_Update_Channel skips processing
+    - Set by: SSP_Init, SSP_Stop_SoundString, SSP_CTRL_END (stack empty)
+    
+  PLAYING (1):
+    - Actively processing sound string
+    - Reads and executes bytes until WAIT encountered
+    - Set by: SSP_Start_SoundString, wait timeout
+    
+  WAITING (2):
+    - Paused until wait counter reaches 0
+    - WAIT_COUNT decremented each frame
+    - Set by: SSP_CTRL_WAIT control byte
+
+Channel Memory Map:
+  Channel 0: 0xE000-0xE00E (15 bytes)
+  Channel 1: 0xE00F-0xE01D (15 bytes)
+  Channel 2: 0xE01E-0xE02C (15 bytes)
+  Channel 3: 0xE02D-0xE03B (15 bytes)
+  Channel 4: 0xE03C-0xE04A (15 bytes)
+  Channel 5: 0xE04B-0xE059 (15 bytes)
+  Channel 6: 0xE05A-0xE068 (15 bytes)
+  Channel 7: 0xE069-0xE077 (15 bytes)
+
+================================================================================
+5. CHANNEL ALLOCATION STRATEGIES
+================================================================================
+
+With only 3 PSG hardware channels but 8 virtual SSP channels, allocation
+strategies vary by game requirements:
+
+5.1 Time-Division Multiplexing
+-------------------------------
+- Assign multiple SSP channels to same PSG channel
+- Ensure only one plays at a time (priority system)
+- Example: Channels 0-2 for sound effects (highest priority), channels 3-5
+  for music (lowest priority), channels 6-7 for ambient (medium priority)
+
+5.2 Static Allocation
+----------------------
+- Channel 0-2: Music (PSG A/B/C mapped 1:1)
+- Channel 3-7: Sound effects (compete for PSG channels)
+- Interrupt music when critical sound plays
+
+5.3 Dynamic Assignment
+-----------------------
+- Sound effects grab PSG channels on-demand
+- Music tracks release channels when not actively playing notes
+- Requires coordination between sound string design
+
+Example - Static Allocation:
+    ; Music uses channels 0-2 (PSG A/B/C)
+    ld a, 0
+    ld hl, Music_ChannelA
+    call SSP_Start_SoundString
+    ld a, 1
+    ld hl, Music_ChannelB
+    call SSP_Start_SoundString
+    ld a, 2
+    ld hl, Music_ChannelC
+    call SSP_Start_SoundString
+    
+    ; Sound effects use channels 3-7
+    ld a, 3
+    ld hl, SFX_Explosion
+    call SSP_Start_SoundString
+
+================================================================================
+6. PERFORMANCE CHARACTERISTICS
+================================================================================
+
+Timing Guarantees:
+- SSP_Update_SoundString processes all 8 channels sequentially
+- Each channel processes until WAIT or END encountered
+- Worst case: All 8 channels process many register writes in same frame
+
+Execution Time (rough estimates per channel):
+- IDLE channel: ~20 cycles (status check + return)
+- WAITING channel: ~50 cycles (decrement counter)
+- PLAYING channel: ~100 cycles per register write
+- Control bytes: ~50-150 cycles depending on type
+
+Recommendations:
+- Keep sound strings short between WAIT commands (<10 register writes)
+- Use sub-sound-strings to factor out common patterns
+- If timing is critical, profile with emulator cycle counters
+
+Memory Usage:
+- RAM: 120 bytes fixed (8 channels × 15 bytes)
+- ROM: Variable (sound string data size)
+
+================================================================================
+7. ADVANCED TECHNIQUES
+================================================================================
+
+7.1 Drum Loops with Sub-Strings
+--------------------------------
+Sub-sound-strings enable compact drum patterns:
+
+SoundString_DrumLoop:
+    db SSP_CTRL_CALL
+    dw SubString_Kick
+    db %10000011              ; 4 frames
+    db SSP_CTRL_CALL
+    dw SubString_Snare
+    db %10000011
+    db SSP_CTRL_CALL
+    dw SubString_HiHat
+    db %10000001              ; 2 frames
+    db SSP_CTRL_CALL
+    dw SubString_HiHat
+    db %10000001
+    db SSP_CTRL_GOTO
+    dw SoundString_DrumLoop   ; Loop forever
+
+7.2 Music with Intro + Loop
+----------------------------
+Use GOTO to skip intro on subsequent loops:
+
+SoundString_Music:
+    ; Intro (plays once)
+    db 8, 12
+    db 0, 100
+    db %10011111              ; 32 frames
+    db 8, 0
+.loop:
+    ; Main loop (repeats)
+    db 8, 10
+    db 0, 200
+    db %10011111
+    db 8, 0
+    db %10011111
+    db SSP_CTRL_GOTO
+    dw .loop                  ; Skip intro
+
+7.3 Dynamic Volume Envelopes
+-----------------------------
+Fade out by repeatedly writing decreasing volumes:
+
+SoundString_FadeOut:
+    db 8, 15                  ; Start loud
+    db 0, 100
+    db %10000011              ; Wait 4 frames
+    db 8, 12
+    db %10000011
+    db 8, 9
+    db %10000011
+    db 8, 6
+    db %10000011
+    db 8, 3
+    db %10000011
+    db 8, 0                   ; Silence
+    db SSP_CTRL_END
+
+7.4 Pitch Sweeps
+----------------
+Repeatedly write changing frequencies:
+
+SoundString_Siren:
+    db 8, 10
+    db 0, 50                  ; Low pitch
+    db %10000000
+    db 0, 60
+    db %10000000
+    db 0, 70
+    db %10000000
+    db 0, 80
+    db %10000000
+    db 0, 70
+    db %10000000
+    db 0, 60
+    db %10000000
+    db SSP_CTRL_GOTO
+    dw SoundString_Siren      ; Loop siren
+
+================================================================================
+8. FUTURE EXTENSIBILITY
+================================================================================
+
+The SSP architecture separates sequencing logic from hardware access,
+enabling future enhancements:
+
+8.1 Alternative Sound Chips
+----------------------------
+- SCC (Konami Sound Creative Chip): 5 wavetable channels
+- OPLL (YM2413): 9 FM synthesis channels
+- PCM sample playback via custom hardware
+
+Implementation strategy:
+- Keep SSP as-is for sequencing
+- Replace PSG_Write() calls with chip-specific functions
+- Extend register number range (e.g., 16-31 for SCC)
+- Maintain same control byte format (WAIT, END, GOTO, CALL)
+
+8.2 Offline Audio Processing
+-----------------------------
+For speech or complex samples:
+- Use Python/C++ tools to analyze WAV files
+- Extract frequency peaks per frame (FFT)
+- Generate SSP sound strings with register writes
+- Playback at 60fps mimics sample playback
+
+Reference: SMS Power "Talking PSG" proof-of-concept
+
+================================================================================
+9. TROUBLESHOOTING
+================================================================================
+
+Problem: Sound plays at half speed
+  Solution: Ensure SSP_Update_SoundString called every frame (60fps)
+  
+Problem: OpenMSX warns about unsafe I/O access
+  Solution: Check all MIXER (register 7) writes use %10xxxxxx pattern
+  
+Problem: Sound cuts out unexpectedly
+  Solution: Verify SSP_CTRL_END present at end of all sound strings
+  
+Problem: Clicks/pops in audio
+  Solution: Set volume to 0 before changing frequency dramatically
+  
+Problem: Music doesn't loop
+  Solution: Add SSP_CTRL_GOTO at end pointing to loop start address
+  
+Problem: Sub-string doesn't return
+  Solution: Ensure SSP_CTRL_END present at end of sub-string
+  
+Problem: Channels don't play
+  Solution: Check SSP_Init and PSG_Init both called at startup
+
+================================================================================
+10. VERSION HISTORY
+================================================================================
+
+Version 2.0 (2024)
+  - Refactored from PSG Sound String Player 1.0
+  - Separated hardware layer (psg.asm) from sequencer (ssp.asm)
+  - Renamed constants: PSG_CTRL_* → SSP_CTRL_*
+  - Renamed functions: PSG_*_SoundString → SSP_*_SoundString
+  - Added PSG_Init separate from SSP_Init
+  - Updated documentation to reflect architectural separation
+  - Maintained backward compatibility with sound string data format
+
+Version 1.0 (2024)
+  - Initial implementation as PSG Sound String Player
+  - 8-channel support with frame-accurate timing
+  - Control bytes: WAIT, END, GOTO, CALL
+  - Sub-sound-strings with 4-level call stack
+  - Musical note table (97 notes, C1-C8)
+
+================================================================================

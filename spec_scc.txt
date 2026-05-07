@@ -1,0 +1,1139 @@
+================================================================================
+SCC (Sound Creative Chip) - Technical Specification
+================================================================================
+Version: 1.0
+Target Platform: MSX with Konami SCC cartridge (K051649)
+Language: Z80 Assembly
+Hardware Layer: scc.asm
+
+================================================================================
+1. OVERVIEW
+================================================================================
+
+The Konami SCC (Sound Creative Chip, K051649) is a 5-channel wavetable
+synthesizer found in Konami MSX game cartridges. It provides richer timbres
+than the standard PSG through custom waveform synthesis.
+
+Key Features:
+- 5 independent channels (vs PSG's 3)
+- 32-byte custom waveforms per channel (8-bit signed samples)
+- Channels 1-3 have independent waveforms
+- Channels 4-5 SHARE the same waveform (standard SCC limitation)
+- 12-bit frequency control (same formula as PSG)
+- 4-bit volume per channel (0-15)
+- Memory-mapped I/O at $9800-$98FF
+
+Found in Konami Games:
+- Gradius 2 (Nemesis 2)
+- Metal Gear
+- Space Manbow
+- King's Valley 2
+- Snatcher
+- SD Snatcher
+
+Hardware Note:
+The SCC is embedded in Konami game cartridges and appears in the cartridge
+slot (typically slot 2). It uses memory-mapped I/O in the $9800-$98FF range,
+which does NOT conflict with standard MSX RAM at $C000-$FFFF.
+
+Slot Management:
+The scc.asm implementation assumes the typical MSX memory configuration:
+  Page 0 ($0000-$3FFF): BIOS (slot 0)
+  Page 1 ($4000-$7FFF): Your game cartridge (slot 1)
+  Page 2 ($8000-$BFFF): SCC cartridge (slot to be detected)
+  Page 3 ($C000-$FFFF): RAM (slot 3)
+
+SCC_Detect scans slots 0-3 for Page 2 to find the SCC. SCC_Init then
+PERMANENTLY switches Page 2 to that slot. After initialization, all other
+functions access SCC registers directly without slot switching overhead.
+
+================================================================================
+1.1 CODING CONVENTIONS
+================================================================================
+
+Label Naming:
+To prevent label conflicts across multiple assembly files, all local labels
+within a routine MUST include the routine name as a suffix.
+
+Correct:
+    SCC_Detect:
+        <code>
+    .test_slot_SCC_Detect:      ; Good - includes function name
+        <code>
+        djnz .test_slot_SCC_Detect
+
+Incorrect:
+    SCC_Detect:
+        <code>
+    .test_slot:                  ; Bad - generic name may conflict
+        <code>
+        djnz .test_slot
+
+This convention prevents assembler errors when generic labels like .loop,
+.done, .continue, .not_found are accidentally reused across files.
+
+================================================================================
+2. HARDWARE REFERENCE
+================================================================================
+
+2.1 Memory Map (Standard SCC)
+-----------------------------
+Address Range   Size    Purpose
+-------------   ----    -----------------------------------------------
+$9800-$981F     32      Waveform data for channel 1
+$9820-$983F     32      Waveform data for channel 2
+$9840-$985F     32      Waveform data for channel 3
+$9860-$987F     32      Waveform data for channels 4 AND 5 (SHARED!)
+$9880-$9881     2       Frequency register for channel 1 (12-bit)
+$9882-$9883     2       Frequency register for channel 2
+$9884-$9885     2       Frequency register for channel 3
+$9886-$9887     2       Frequency register for channel 4
+$9888-$9889     2       Frequency register for channel 5
+$988A           1       Volume register for channel 1 (4-bit)
+$988B           1       Volume register for channel 2
+$988C           1       Volume register for channel 3
+$988D           1       Volume register for channel 4
+$988E           1       Volume register for channel 5
+$988F           1       Channel enable register (bits 0-4)
+$9890-$989F     16      Mirror of $9880-$988F
+$98A0-$98DF     64      No function (unused)
+$98E0-$98FF     32      Test register (write-only, rarely used)
+
+Note: Most games only use $9800-$988F. The $98A0-$98FF range has no
+documented function except the test register at $98E0.
+
+Memory Mirroring:
+The SCC does not decode address lines A8-A10, so:
+  $9800-$98FF mirrors to $9900-$99FF, $9A00-$9AFF, etc.
+  All addresses $9800-$9FFF access the same SCC registers.
+
+IMPORTANT - Standard SCC vs SCC+:
+This specification targets the STANDARD SCC (K051649) chip where:
+  - Channels 4 and 5 SHARE waveform data at $9860-$987F
+  - Writing to this area affects BOTH channels 4 AND 5
+  - Total: 4 unique waveforms (ch 1-3 independent, ch 4-5 shared)
+
+The SCC+ (K052539) variant has a different memory map with 5 independent
+waveforms. We do NOT target SCC+.
+
+2.2 MSX Slot System and SCC Access
+-----------------------------------
+The SCC cartridge is physically located in a cartridge slot (typically slot 2),
+but accessing it requires understanding MSX's memory management system.
+
+MSX Slot Architecture:
+- MSX has 4 primary slots (0-3), each can hold different hardware
+- The 64KB address space is divided into 4 pages of 16KB each:
+    Page 0: $0000-$3FFF (typically slot 0: BIOS ROM)
+    Page 1: $4000-$7FFF (typically slot 1: your game cartridge)
+    Page 2: $8000-$BFFF (configurable, where SCC lives)
+    Page 3: $C000-$FFFF (typically slot 3: RAM)
+
+- Each page can independently show a different slot
+- Slot configuration controlled by Primary Slot Select Register (I/O port $A8)
+
+Slot Register Format ($A8):
+    Bits 7-6: Page 3 slot (which slot appears at $C000-$FFFF)
+    Bits 5-4: Page 2 slot (which slot appears at $8000-$BFFF) ← IMPORTANT!
+    Bits 3-2: Page 1 slot (which slot appears at $4000-$7FFF)
+    Bits 1-0: Page 0 slot (which slot appears at $0000-$3FFF)
+
+2.3 SCC Module RAM Usage
+-------------------------
+The SCC module uses 21 bytes of RAM starting at $E200 for auto-morph state:
+
+SCC_RAM_BASE                equ $E200       ; Base for SCC module variables
+
+SCC_Found_Slot              equ $E200       ; 1 byte: 0=not found, 1-4=slot+1
+SCC_AutoMorph_Active        equ $E201       ; 4 bytes: active flags (1 per slot)
+SCC_AutoMorph_Target_Low    equ $E205       ; 4 bytes: target waveform ptr low
+SCC_AutoMorph_Target_High   equ $E209       ; 4 bytes: target waveform ptr high
+SCC_AutoMorph_Speed         equ $E20D       ; 4 bytes: speed (0=every frame)
+SCC_AutoMorph_Counter       equ $E211       ; 4 bytes: frame counter per slot
+
+Total: 21 bytes ($E200-$E214)
+
+Auto-Morph State Per Slot:
+- Active: 1=morphing enabled, 0=disabled
+- Target_Low/High: 16-bit pointer to target waveform data
+- Speed: 0=every frame, 1=every 2 frames, N=every N+1 frames
+- Counter: Frame counter for speed control (0 to Speed)
+
+This RAM is automatically initialized by SCC_Init and managed by:
+- SCC_Start_Auto_Morph: Sets state for a slot
+- SCC_Stop_Auto_Morph: Clears active flag for a slot
+- SCC_Update: Processes all slots each frame
+- SCC_Set_Waveform: Stops auto-morph for that slot
+- SCC_Stop: Clears all auto-morph state
+
+The Problem:
+When you boot with two cartridges:
+- Slot 1: Your game ROM (typically mapped to pages 1-2)
+- Slot 2: SCC cartridge (physically present but NOT in address space)
+
+When your code writes to $9000 or $9800, it writes to whatever is CURRENTLY
+mapped to page 2. If your game is in page 2, the write goes to your ROM
+(which does nothing). It does NOT reach the SCC in slot 2!
+
+The Solution:
+Before accessing SCC registers, you must:
+1. Save the current slot configuration
+2. Switch page 2 to the slot containing the SCC
+3. Access SCC registers ($9000-$98FF)
+4. Restore the original slot configuration
+
+Example - Switching to SCC in slot 2:
+    ; Save current slot config
+    in a, ($A8)             ; Read slot register
+    push af                 ; Save it
+    
+    ; Switch page 2 to slot 2
+    and %11000011           ; Keep page 0,1,3 settings
+    or  %00001000           ; Set page 2 (bits 5-4) to slot 2
+    out ($A8), a            ; Apply new configuration
+    
+    ; NOW you can access SCC
+    ld a, $3F
+    ld ($9000), a           ; Enable SCC mode
+    ld a, $55
+    ld ($9800), a           ; Write to SCC waveform RAM
+    
+    ; Restore original slots
+    pop af
+    out ($A8), a
+
+For Simplicity During Development:
+You can define a constant for which slot has the SCC and always switch to it:
+    SCC_SLOT equ 2          ; SCC cartridge in slot 2
+
+2.3 Bank Control and SCC Enable
+--------------------------------
+Once page 2 is switched to the correct slot, the SCC registers at $9800-$98FF
+become accessible when you write $3F to the bank control register at $9000.
+
+Enabling SCC Mode:
+    ld a, $3F
+    ld ($9000), a           ; Write 3Fh to bank select register
+
+This switches the Konami cartridge mapper to expose SCC registers. Without
+this write, the SCC is not accessible (regular ROM appears instead).
+
+Detection Strategy:
+1. Switch page 2 to the slot you want to test (e.g., slot 2)
+2. Write $3F to $9000
+3. Check if $9800-$987F behaves as RAM (read/write test)
+4. If successful, SCC is present in that slot
+5. Restore original slot configuration
+
+Note: The area $9800-$987F is RAM-like (waveforms can be read back).
+The area $9880-$98FF is write-only (reads return $FF).
+
+2.4 Waveform Memory ($9800-$987F)
+----------------------------------
+Waveform Layout (Standard SCC):
+- Channel 1: $9800-$981F (32 bytes, independent)
+- Channel 2: $9820-$983F (32 bytes, independent)
+- Channel 3: $9840-$985F (32 bytes, independent)
+- Channels 4-5: $9860-$987F (32 bytes, SHARED!)
+
+CRITICAL: Channels 4 and 5 share the same waveform!
+- $9860-$987F contains the waveform for BOTH channels 4 AND 5
+- Writing to this area affects BOTH channels simultaneously
+- Both channels will always have identical timbre
+- Use channels 4 and 5 for harmony/unison/octaves
+- Channels 1-3 can each have unique timbres
+Sample Format: 8-bit signed two's complement
+  $00-$7F: Positive samples (0 to +127)
+  $80-$FF: Negative samples (-128 to -1)
+
+The SCC replays these 32 samples in a loop at the frequency specified by
+the channel's frequency register.
+
+Example - Square Wave (50% duty cycle):
+    db $7F,$7F,$7F,$7F,$7F,$7F,$7F,$7F  ; High for 8 samples
+    db $7F,$7F,$7F,$7F,$7F,$7F,$7F,$7F  ; High for 8 samples
+    db $81,$81,$81,$81,$81,$81,$81,$81  ; Low for 8 samples
+    db $81,$81,$81,$81,$81,$81,$81,$81  ; Low for 8 samples
+
+Example - Sine Wave (32 samples):
+    db $00,$19,$31,$48,$5A,$6A,$77,$7F  ; 0° to 90°
+    db $7F,$77,$6A,$5A,$48,$31,$19,$00  ; 90° to 180°
+    db $00,$E7,$CF,$B8,$A6,$96,$89,$81  ; 180° to 270°
+    db $81,$89,$96,$A6,$B8,$CF,$E7,$00  ; 270° to 360°
+
+Example - Sawtooth Wave:
+    db $81,$85,$89,$8D,$91,$95,$99,$9D
+    db $A1,$A5,$A9,$AD,$B1,$B5,$B9,$BD
+    db $C1,$C5,$C9,$CD,$D1,$D5,$D9,$DD
+    db $E1,$E5,$E9,$ED,$F1,$F5,$F9,$FD
+
+Example - Triangle Wave:
+    db $00,$10,$20,$30,$40,$50,$60,$70
+    db $7F,$70,$60,$50,$40,$30,$20,$10
+    db $00,$F0,$E0,$D0,$C0,$B0,$A0,$90
+    db $81,$90,$A0,$B0,$C0,$D0,$E0,$F0
+
+2.4 Frequency Registers ($9880-$9889)
+--------------------------------------
+Each channel has a 12-bit frequency register (2 bytes: low, high).
+
+Format:
+  Byte 0 (low):  bits 0-7 of period value
+  Byte 1 (high): bits 8-11 of period value (bits 4-7 unused)
+
+Frequency Formula:
+  Frequency (Hz) = 3579545 / (32 × Period)
+  
+Or equivalently:
+  Period = 3579545 / (32 × Frequency)
+
+This is IDENTICAL to the PSG formula when accounting for clock differences:
+  PSG: Period = 1789773 / (16 × Frequency)
+  SCC: Period = 3579545 / (32 × Frequency)
+  
+Both simplify to: Period = 111860.8 / Frequency
+
+IMPORTANT: The PSG note table can be reused directly for SCC!
+  NOTE_C4_FINE, NOTE_C4_COARSE from psg.asm work identically on SCC.
+
+Example - Set channel 1 to middle C (261.6 Hz):
+    ld hl, ($01AC)          ; Period for C4 (428 decimal)
+    ld a, l
+    ld ($9880), a           ; Write low byte
+    ld a, h
+    and $0F                 ; Mask to 4 bits
+    ld ($9881), a           ; Write high byte
+
+Or using note constants:
+    ld a, 0                 ; Channel 0
+    ld de, NOTE_C4          ; Period from psg.asm
+    call SCC_Set_Frequency
+
+2.5 Volume Registers ($988A-$988E)
+-----------------------------------
+Each channel has a 4-bit volume control (0-15).
+
+Format: Only bits 0-3 are used, bits 4-7 are ignored
+  $0: Silent
+  $F: Maximum volume
+
+Volume is LINEAR (not logarithmic like some chips).
+
+Example - Set channel 1 to maximum volume:
+    ld a, $0F
+    ld ($988A), a
+
+Example - Set channel 3 to 50% volume:
+    ld a, $08
+    ld ($988C), a
+
+2.6 Channel Enable Register ($988F)
+------------------------------------
+One byte controls which channels are enabled.
+
+Format: Bits 0-4 control channels 1-5, bits 5-7 unused
+  Bit 0: Channel 1 enable (1=on, 0=off)
+  Bit 1: Channel 2 enable
+  Bit 2: Channel 3 enable
+  Bit 3: Channel 4 enable
+  Bit 4: Channel 5 enable
+
+Example - Enable all 5 channels:
+    ld a, %00011111         ; Bits 0-4 set
+    ld ($988F), a
+
+Example - Enable only channels 1 and 5:
+    ld a, %00010001         ; Bits 0 and 4 set
+    ld ($988F), a
+
+Example - Disable all channels (silence):
+    xor a
+    ($988F), a
+
+================================================================================
+3. API FUNCTIONS
+================================================================================
+
+3.1 SCC_Detect
+--------------
+Purpose: Scan all slots on Page 2 to detect which contains the SCC
+Input: None
+Output: A = slot number (0-3) if found, $FF if not found
+        SCC_Found_Slot variable set (0=not found, 1-4=slot+1)
+Preserves: BC, DE, HL
+Notes:
+  - Tests each slot (0-3) by switching Page 2 temporarily
+  - Writes $3F to $9000 to enable SCC mode
+  - Verifies $9800-$987F behaves as RAM (readable/writable)
+  - Restores original slot configuration after test
+  - Safe to call even if no SCC present
+  - Call ONCE at program startup before SCC_Init
+
+Example:
+    call SCC_Detect
+    cp $FF
+    jr z, .no_scc           ; Not found
+    ; Found in slot A (0-3)
+    call SCC_Init
+
+3.2 SCC_Init
+------------
+Purpose: PERMANENTLY switch Page 2 to SCC slot and initialize hardware
+Input: None (uses SCC_Found_Slot from SCC_Detect)
+Output: None
+Preserves: BC, DE, HL
+Notes:
+  - PERMANENTLY switches Page 2 ($8000-$BFFF) to SCC slot
+  - Writes $3F to $9000 to enable SCC mode
+  - Disables all channels via $988F
+  - Sets all volumes to 0
+  - After this, all SCC functions work without slot switching
+  - Call ONLY if SCC_Detect returned success (A != $FF)!
+  - Call ONCE at program startup
+
+Example:
+    call SCC_Detect
+    cp $FF
+    ret z                   ; No SCC, abort
+    call SCC_Init
+
+3.3 SCC_Set_Waveform
+--------------------
+Purpose: Load 32-byte waveform data into one of 4 waveform slots
+Input: A = waveform slot (0-3)
+       HL = pointer to 32-byte waveform data
+Output: None
+Preserves: BC, DE, HL
+Notes:
+  - Waveform data must be 32 bytes of signed 8-bit samples
+  - Slots 0-2 have independent waveforms
+  - Slot 3 is SHARED by channels 3 AND 4!
+  - Use slots 0-2 for unique timbres
+  - Use channels 3-4 together (harmony, unison, octaves)
+  - Page 2 must already be switched to SCC (done by SCC_Init)
+
+Example:
+    ld a, 0                 ; Waveform slot 0 (independent)
+    ld hl, Waveform_Square
+    call SCC_Set_Waveform
+
+Example - Channels 3 and 4 share waveform slot 3:
+    ld a, 3                 ; Waveform slot 3
+    ld hl, Waveform_Bass
+    call SCC_Set_Waveform   ; Channels 3 AND 4 now use bass!
+    
+    ; Both channels 3 and 4 can play different notes with same timbre
+    ld a, 3
+    ld hl, NOTE_C2          ; Channel 3 plays C2
+    call SCC_Set_Frequency
+    ld a, 4
+    ld hl, NOTE_G2          ; Channel 4 plays G2 (harmony)
+    call SCC_Set_Frequency
+
+3.4 SCC_Set_Frequency
+---------------------
+Purpose: Set frequency (pitch) for one channel
+Input: A = channel (0-4)
+       HL = 12-bit frequency period value
+Output: None
+Preserves: BC, DE, HL
+Notes:
+  - Use PSG note constants (NOTE_C4, etc.) directly
+  - Lower period = higher pitch
+  - Page 2 must already be switched to SCC (done by SCC_Init)
+
+Example:
+    ld a, 0                 ; Channel 0
+    ld hl, NOTE_A4          ; 440 Hz
+    call SCC_Set_Frequency
+
+3.5 SCC_Set_Volume
+------------------
+Purpose: Set volume for one channel
+Input: A = channel (0-4)
+       B = volume (0-15, where 15 is maximum)
+Output: None
+Preserves: BC, DE, HL
+Notes:
+  - Volume is 4-bit (0-15)
+  - 0 = silent, 15 = maximum
+  - Page 2 must already be switched to SCC (done by SCC_Init)
+
+Example:
+    ld a, 0                 ; Channel 0
+    ld b, 12                ; Volume = 12/15
+    call SCC_Set_Volume
+
+3.6 SCC_Stop
+------------
+Purpose: Stop all SCC channels immediately by setting all volumes to 0
+Input: None
+Output: None
+Preserves: All registers
+Notes:
+  - Silences all 5 SCC channels instantly
+  - Does not disable channels (they remain enabled)
+  - Does not affect frequency or waveform settings
+  - Useful for stopping music/effects without re-initialization
+  - Page 2 must already be switched to SCC (done by SCC_Init)
+
+Example - Stop all SCC audio:
+    call SCC_Stop           ; All channels silent
+
+Example - Pause and resume pattern:
+    call SCC_Stop           ; Pause
+    ; ... game logic ...
+    ld a, 0
+    ld b, 15
+    call SCC_Set_Volume     ; Resume channel 0
+    ld a, 1
+    ld b, 15
+    call SCC_Set_Volume     ; Resume channel 1
+    ; etc.
+
+3.7 SCC_Enable_Channels
+-----------------------
+Purpose: Enable or disable channels via bitmask
+Input: A = channel enable bitmask (bits 0-4)
+       Bit 0 = channel 1, bit 1 = channel 2, etc.
+Output: None
+Preserves: BC, DE, HL
+Notes:
+  - Set bit to 1 to enable channel, 0 to disable
+  - Disabling a channel silences it immediately
+  - Page 2 must already be switched to SCC (done by SCC_Init)
+
+Example - Enable channels 1, 2, and 5:
+    ld a, %00010011         ; Bits 0, 1, 4 set
+    call SCC_Enable_Channels
+
+Example - Disable all channels:
+    xor a                   ; A = 0
+    call SCC_Enable_Channels
+  - Safe to call even if no SCC present
+  - Call ONCE at program startup before SCC_Init
+
+Example:
+    call SCC_Detect
+    cp $FF
+    jr z, .no_scc           ; Not found
+    ; Found in slot A (0-3)
+    call SCC_Init
+
+3.2 SCC_Init
+------------
+Purpose: PERMANENTLY switch Page 2 to SCC slot and initialize hardware
+Input: None (uses SCC_Found_Slot from SCC_Detect)
+Output: None
+Preserves: BC, DE, HL
+Notes:
+  - PERMANENTLY switches Page 2 ($8000-$BFFF) to SCC slot
+  - Writes $3F to $9000 to enable SCC mode
+  - Disables all channels via $988F
+  - Sets all volumes to 0
+  - After this, all SCC functions work without slot switching
+  - Call ONLY if SCC_Detect returned success (A != $FF)!
+  - Call ONCE at program startup
+
+Example:
+    call SCC_Detect
+    cp $FF
+    ret z                   ; No SCC, abort, but see notes!)
+       HL = pointer to 32-byte waveform data
+Output: None
+Preserves: BC, DE
+Notes:
+  - Waveform data must be 32 bytes of signed 8-bit samples
+  - Channels 0-2 have independent waveforms
+  - Channels 3-4 SHARE waveform (writing to either affects both!)
+  - Use channels 0-2 for unique timbres
+  - Use channels 3-4 together (harmony, unison, octaves)
+
+Example:
+    ld a, 0                 ; Channel 0 (independent)
+    ld hl, Waveform_Square
+    call SCC_Set_Waveform
+
+Example - Channels 3 and 4 share waveform:
+    ld a, 3                 ; Set channel 3 waveform
+    ld hl, Waveform_Bass
+    call SCC_Set_Waveform   ; Channels 3 AND 4 now use bass!
+    
+    ; Both channels 3 and 4 can play different notes with same timbre
+    ld a, 3
+    ld de, NOTE_C2          ; Channel 3 plays C2
+    call SCC_Set_Frequency
+    ld a, 4
+    ld de, NOTE_G2          ; Channel 4 plays G2 (same waveform!)
+    call SCC_Set_Frequency
+    ld a, 0                 ; Channel 0
+    ld hl, Waveform_Square
+    call SCC_Set_Waveform
+
+Example - Set all channels 0-3 to same waveform:
+    ld a, 0                 ; Any of channels 0-3
+    ld hl, Waveform_Sine
+    call SCC_Set_Waveform   ; Now channels 0-3 all use sine
+
+3.4 SCC_Set_Frequency
+---------------------
+Purpose: Set channel frequency (pitch)
+Input: A = channel number (0-4)
+       DE = 12-bit frequency period value
+Output: None
+Preserves: BC, HL
+Notes:
+  - Period value range: 0-4095 ($000-$FFF)
+  - Use PSG note constants: NOTE_C4, NOTE_G5, etc.
+  - Lower period = higher pitch
+  - Period 0 is special case (no sound)
+
+Example - Play middle C on channel 0:
+    ld a, 0                 ; Channel 0
+    ld de, NOTE_C4          ; From psg.asm
+    call SCC_Set_Frequency
+
+Example - Play C major chord (C-E-G):
+    ld a, 0
+    ld de, NOTE_C4
+    call SCC_Set_Frequency
+    ld a, 1
+    ld de, NOTE_E4
+    call SCC_Set_Frequency
+    ld a, 2
+    ld de, NOTE_G4
+    call SCC_Set_Frequency
+
+3.5 SCC_Set_Volume
+------------------
+Purpose: Set channel volume
+Input: A = channel number (0-4)
+       E = volume (0-15)
+Output: None
+Preserves: BC, HL
+Notes:
+  - Volume range: 0 (silent) to 15 (maximum)
+  - Linear volume scale
+  - Does not enable/disable channel (use SCC_Enable_Channels)
+
+Example - Set channel 0 to maximum volume:
+    ld a, 0                 ; Channel 0
+    ld e, 15                ; Maximum volume
+    call SCC_Set_Volume
+
+Example - Fade out channel 2:
+    ld a, 2
+    ld e, 10
+    call SCC_Set_Volume
+    ; ... wait ...
+    ld a, 2
+    ld e, 5
+    call SCC_Set_Volume
+    ; ... wait ...
+    ld a, 2
+    ld e, 0
+    call SCC_Set_Volume
+
+3.6 SCC_Enable_Channels
+------------------------
+Purpose: Enable or disable channels
+Input: A = enable mask (bits 0-4 for channels 0-4)
+Output: None
+Preserves: BC, DE, HL
+Notes:
+  - Bit 0 = channel 0, bit 1 = channel 1, etc.
+  - 1 = enabled, 0 = disabled
+  - Setting volume to 0 also silences, but this is cleaner
+
+Example - Enable all channels:
+    ld a, %00011111
+    call SCC_Enable_Channels
+
+Example - Enable only channels 0, 2, 4:
+    ld a, %00010101
+    call SCC_Enable_Channels
+
+Example - Disable all channels (silence):
+    xor a
+    call SCC_Enable_Channels
+
+3.7 SCC_Stop
+------------
+Purpose: Silence all SCC channels immediately
+Input: None
+Output: None
+Preserves: BC, DE, HL
+Notes:
+  - Sets all volumes to 0
+  - Disables all channels
+  - Does NOT clear waveform memory
+  - Call when stopping music/sound effects
+
+Example:
+    call SCC_Stop           ; Immediate silence
+
+3.8 SCC_Morph_Waveform
+----------------------
+Purpose: Gradually morph current waveform toward a target waveform
+Input: A = waveform slot (0-3)
+       HL = pointer to 32-byte target waveform data
+Output: None
+Preserves: BC, DE, HL
+Notes:
+  - Each byte moves one step closer to target (±1)
+  - Call repeatedly each frame to create smooth transitions
+  - Creates gradual timbral changes (e.g., verse → chorus)
+  - Waveform 3 is shared by channels 3 AND 4
+  - No audible clicks when morphing (smooth byte-by-byte change)
+  - Morph completes when all 32 bytes match target
+
+Example - Morph channel 0 from sine to sawtooth:
+    ; Initialize with sine wave
+    ld a, 0
+    ld hl, Waveform_Sine
+    call SCC_Set_Waveform
+    
+    ; Each frame, morph toward sawtooth
+.morph_loop:
+    ld a, 0
+    ld hl, Waveform_Sawtooth
+    call SCC_Morph_Waveform
+    ; ... wait for next frame ...
+    jr .morph_loop          ; Repeat until fully morphed
+
+Example - Crossfade between two timbres (32 frames):
+    ; Start with waveform A
+    ld a, 1
+    ld hl, Waveform_Square
+    call SCC_Set_Waveform
+    
+    ; Morph to waveform B over 32 frames
+    ld b, 32
+.crossfade_loop:
+    push bc
+    ld a, 1
+    ld hl, Waveform_Triangle
+    call SCC_Morph_Waveform
+    ; ... wait one frame ...
+    pop bc
+    djnz .crossfade_loop
+
+Example - Dynamic verse/chorus transitions:
+.verse:
+    ; Morph toward soft sine
+    ld a, 0
+    ld hl, Waveform_Sine
+    call SCC_Morph_Waveform
+    ; ... play verse music ...
+    
+.chorus:
+    ; Morph toward bright sawtooth
+    ld a, 0
+    ld hl, Waveform_Sawtooth
+    call SCC_Morph_Waveform
+    ; ... play chorus music ...
+
+3.9 SCC_Update
+--------------
+Purpose: Update SCC state (auto-morphing, etc.) - Call once per frame
+Input: None
+Output: None
+Preserves: All registers
+Notes:
+  - Must be called every frame (typically from SSP_Update_SoundString)
+  - Processes all active auto-morph slots
+  - Respects speed parameter for each slot
+  - No effect if no auto-morphing is active
+  - Safe to call even if no SCC present (exits early)
+  - Automatically called by SSP if using SSP integration
+
+Example - Manual integration (not using SSP):
+.game_loop:
+    ; ... game logic ...
+    call SCC_Update         ; Update SCC effects
+    halt                    ; Wait for VBLANK
+    jr .game_loop
+
+Example - SSP integration (automatic):
+    ; SSP_Update_SoundString calls SCC_Update internally
+    call SSP_Update_SoundString
+    ; No need to call SCC_Update manually!
+
+3.10 SCC_Start_Auto_Morph
+-------------------------
+Purpose: Start automatic continuous morphing toward a target waveform
+Input: A = waveform slot (0-3)
+       HL = pointer to 32-byte target waveform data
+       B = speed (0=every frame, 1=every 2 frames, N=every N+1 frames)
+Output: None
+Preserves: BC, DE, HL
+Notes:
+  - Morphing continues automatically every frame (controlled by speed)
+  - Speed 0 = morph every frame (fastest, ~32 frames to complete)
+  - Speed 1 = morph every 2 frames (medium, ~64 frames to complete)
+  - Speed 2 = morph every 3 frames (slower)
+  - Speed N = morph every N+1 frames
+  - Requires SCC_Update to be called every frame
+  - Stopped by calling SCC_Set_Waveform or SCC_Stop_Auto_Morph
+  - Independent speed control per waveform slot
+  - All 4 slots can auto-morph simultaneously
+  - Waveform 3 shared by channels 3 AND 4
+  - Designed for background pad evolution and dynamic timbres
+
+Example - Fast auto-morph (every frame):
+    ld a, 0                     ; Waveform slot 0
+    ld hl, Waveform_Sawtooth    ; Target waveform
+    ld b, 0                     ; Speed 0 (fastest)
+    call SCC_Start_Auto_Morph
+    ; Now morphing happens automatically each frame!
+
+Example - Medium speed auto-morph:
+    ld a, 1                     ; Waveform slot 1
+    ld hl, Waveform_Triangle
+    ld b, 1                     ; Speed 1 (every 2 frames)
+    call SCC_Start_Auto_Morph
+
+Example - Slow auto-morph for ambient pads:
+    ld a, 2
+    ld hl, Waveform_Sine
+    ld b, 5                     ; Speed 5 (every 6 frames)
+    call SCC_Start_Auto_Morph
+    ; Creates very slow, evolving timbre
+
+Example - Stop auto-morph by setting new waveform:
+    ld a, 0
+    ld hl, Waveform_Sawtooth
+    ld b, 0
+    call SCC_Start_Auto_Morph   ; Start morphing
+    ; ... music plays with evolving timbre ...
+    ld a, 0
+    ld hl, Waveform_Square
+    call SCC_Set_Waveform       ; Stops auto-morph, sets instantly
+
+3.11 SCC_Stop_Auto_Morph
+------------------------
+Purpose: Stop automatic morphing for a waveform slot
+Input: A = waveform slot (0-3)
+Output: None
+Preserves: All registers
+Notes:
+  - Stops auto-morphing but leaves waveform unchanged
+  - Current waveform remains frozen at current state
+  - Safe to call even if slot not auto-morphing
+  - Useful for manual control of when morphing should stop
+  - SCC_Set_Waveform also stops auto-morph automatically
+
+Example - Manual start/stop control:
+    ld a, 0
+    ld hl, Waveform_Sawtooth
+    ld b, 0
+    call SCC_Start_Auto_Morph   ; Start morphing
+    
+    ; ... let it morph for a while ...
+    
+    ld a, 0
+    call SCC_Stop_Auto_Morph    ; Stop (waveform frozen mid-morph)
+
+Example - Conditional morphing:
+.check_game_state:
+    ld a, (GameState)
+    cp STATE_BOSS_BATTLE
+    jr nz, .not_boss
+    
+    ; Start intense morph for boss
+    ld a, 0
+    ld hl, Waveform_Aggressive
+    ld b, 0
+    call SCC_Start_Auto_Morph
+    jr .done
+    
+.not_boss:
+    ; Stop morphing for normal gameplay
+    ld a, 0
+    call SCC_Stop_Auto_Morph
+.done:
+
+Technical Details:
+  - Morphing algorithm: each byte compares current vs target
+  - If current < target: increment by 1
+  - If current > target: decrement by 1
+  - If current = target: no change
+  - Maximum morph time: 255 frames (worst case: $00 → $FF)
+  - Typical morph time: 30-60 frames (related waveforms)
+  - CPU cost: ~1200 cycles per call (32 bytes × comparison/write)
+
+Use Cases:
+  - Smooth timbral evolution during long notes
+  - Crossfading between instrument sounds
+  - Creating "breathing" organic textures
+  - Transitioning between song sections
+  - Real-time wavetable synthesis effects
+
+================================================================================
+4. WAVEFORM DESIGN
+================================================================================
+
+4.1 Waveform Basics
+-------------------
+SCC waveforms are 32-byte arrays of 8-bit signed samples. The SCC plays
+through these 32 samples in a loop at the specified frequency.
+
+Sample Range:
+  $00 = 0 (center)
+  $7F = +127 (maximum positive)
+  $80 = -128 (maximum negative)
+  $FF = -1
+
+Nyquist Limit:
+At the fundamental frequency, the 32-sample waveform is replayed once per
+cycle. Higher harmonics are limited by the 32-sample resolution.
+
+4.2 Common Waveforms
+--------------------
+
+Square Wave (50% duty):
+Waveform_Square:
+    db $7F,$7F,$7F,$7F,$7F,$7F,$7F,$7F
+    db $7F,$7F,$7F,$7F,$7F,$7F,$7F,$7F
+    db $81,$81,$81,$81,$81,$81,$81,$81
+    db $81,$81,$81,$81,$81,$81,$81,$81
+
+Sawtooth (bright, buzzy):
+Waveform_Sawtooth:
+    db $81,$85,$89,$8D,$91,$95,$99,$9D
+    db $A1,$A5,$A9,$AD,$B1,$B5,$B9,$BD
+    db $C1,$C5,$C9,$CD,$D1,$D5,$D9,$DD
+    db $E1,$E5,$E9,$ED,$F1,$F5,$F9,$FD
+
+Triangle (mellow):
+Waveform_Triangle:
+    db $00,$10,$20,$30,$40,$50,$60,$70
+    db $7F,$70,$60,$50,$40,$30,$20,$10
+    db $00,$F0,$E0,$D0,$C0,$B0,$A0,$90
+    db $81,$90,$A0,$B0,$C0,$D0,$E0,$F0
+
+Sine (pure tone):
+Waveform_Sine:
+    db $00,$19,$31,$48,$5A,$6A,$77,$7F
+    db $7F,$77,$6A,$5A,$48,$31,$19,$00
+    db $00,$E7,$CF,$B8,$A6,$96,$89,$81
+    db $81,$89,$96,$A6,$B8,$CF,$E7,$00
+
+Pulse (25% duty - thin, nasal):
+Waveform_Pulse25:
+    db $7F,$7F,$7F,$7F,$7F,$7F,$7F,$7F
+    db $81,$81,$81,$81,$81,$81,$81,$81
+    db $81,$81,$81,$81,$81,$81,$81,$81
+    db $81,$81,$81,$81,$81,$81,$81,$81
+
+Pulse (12.5% duty - very thin):
+Waveform_Pulse12:
+    db $7F,$7F,$7F,$7F,$81,$81,$81,$81
+    db $81,$81,$81,$81,$81,$81,$81,$81
+    db $81,$81,$81,$81,$81,$81,$81,$81
+    db $81,$81,$81,$81,$81,$81,$81,$81
+
+Organ (hollow, harmonic):
+Waveform_Organ:
+    db $00,$30,$50,$60,$70,$78,$7F,$78
+    db $70,$60,$50,$30,$00,$D0,$B0,$A0
+    db $90,$88,$81,$88,$90,$A0,$B0,$D0
+    db $00,$30,$50,$60,$70,$78,$7F,$78
+
+Bass (strong fundamental):
+Waveform_Bass:
+    db $00,$40,$70,$7F,$70,$40,$00,$C0
+    db $90,$81,$90,$C0,$00,$40,$70,$7F
+    db $70,$40,$00,$C0,$90,$81,$90,$C0
+    db $00,$40,$70,$7F,$70,$40,$00,$C0
+
+4.3 Creating Custom Waveforms
+------------------------------
+You can design waveforms mathematically or sample them from audio.
+
+Mathematical Approach:
+  - Use sine/cosine tables for pure harmonics
+  - Combine multiple harmonics for complex timbres
+  - Square/clip samples for distortion effects
+
+Sampling Approach:
+  - Import audio sample
+  - Resample to 32 points
+  - Normalize to -128 to +127 range
+  - Quantize to 8-biLayout Strategy
+------------------------------------
+Standard SCC has 4 unique waveform slots:
+  - Channel 0: independent
+  - Channel 1: independent
+  - Channel 2: independent
+  - Channels 3+4: shared (both use same waveform)
+
+Recommended Channel Allocation:
+
+Strategy 1: Maximum timbral variety (4 unique sounds)
+    Channel 0: Lead melody (square wave)
+    Channel 1: Harmony (triangle wave)
+    Channel 2: Bass (bass waveform)
+    Channel 3: Percussion/effects (noise-like waveform)
+    Channel 4: Doubles channel 3 (harmony, octave, unison)
+
+Strategy 2: Rich chords (3 sounds + doubled bass)
+    Channel 0: Chord note 1 (organ waveform)
+    Channel 1: Chord note 2 (organ waveform)
+    Channel 2: Chord note 3 (organ waveform)
+    Channels 3+4: Bass notes (bass waveform, different pitches)
+
+Strategy 3: Dynamic timbres (change waveforms mid-song)
+    ; Verse: soft sounds
+    ld a, 0
+    ld hl, Waveform_Sine
+    call SCC_Set_Waveform   ; Channel 0 soft
+    
+    ; Chorus: bright sounds
+    ld a, 0
+    ld hl, Waveform_Sawtooth
+    call SCC_Set_Waveform   ; Channel 0 now bright
+
+Example - Using channels 3+4 for octave bass:
+    ld a, 3                 ; Set shared waveform
+    ld hl, Waveform_Bass
+    call SCC_Set_Waveform
+    
+    ld a, 3                 ; Channel 3 = low C
+    ld de, NOTE_C2
+    call SCC_Set_Frequency
+    
+    ld a, 4                 ; Channel 4 = high C (octave up)
+    ld de, NOTE_C3
+    call SCC_Set_Frequency
+    ; Both play bass waveform at different pitches! use organ sound
+    ld a, 0
+    ld hl, Waveform_Organ
+    call SCC_Set_Waveform
+    ; ... play intro ...
+    
+    ; Chorus: switch to bright sawtooth
+    ld a, 0
+    ld hl, Waveform_Sawtooth
+    call SCC_Set_Waveform
+
+================================================
+- 5 channels, 4 unique timbres
+- PSG for UI sounds, SCC for music
+- Total of 8 channels available!
+
+Note on SCC Channel Limitation:
+- Standard SCC has 5 channels but only 4 unique waveforms
+- Channels 3 and 4 must share timbre (but can play different notes)
+- Use shared channels for harmony, octaves, or unison
+- SCC+ (not supported) would have 5 independent waveforms
+================================================
+
+Feature             PSG (AY-3-8910)         SCC (K051649)
+-------             ---------------         -------------
+Channels            3 tone + 1 noise        5 wavetable
+Waveforms           Square only             32-byte custom
+Frequency Control   12-bit (4096 steps)     12-bit (4096 steps)
+Volume Control      4-bit (16 levels)       4-bit (16 levels)
+Frequency Formula   Same (reuse note table) Same (reuse note table)
+Envelope Generator  Yes (hardware)          No (manual)
+Noise Generator     Yes (hardware)          No (use waveforms)
+I/O Method          Port-mapped             Memory-mapped
+Availability        Built-in (all MSX)      Cartridge only
+
+When to Use PSG:
+- Simple beeps and blips
+- Noise/percussion (hardware noise generator)
+- Hardware envelopes for fast attack/decay
+- Guaranteed availability
+
+When to Use SCC:
+- Rich timbres (brass, strings, organ)
+- Bass lines (more "analog" feel)
+- Complex harmonic content
+- 5 simultaneous notes
+
+When to Use Both:
+- PSG for drums/noise (channel C + noise)
+- SCC for melody/harmony/bass (all 5 channels)
+- PSG for UI sounds, SCC for music
+- Total of 8 channels available!
+
+================================================================================
+6. PERFORMANCE NOTES
+================================================================================
+
+Memory Access:
+- SCC registers are memory-mapped, not port-mapped
+- Accessing $9800-$98FF is as fast as RAM access (~11 cycles)
+- No IN/OUT instructions needed (unlike PSG)
+- No register-select latency (unlike PSG)
+
+CPU Usage:
+- Writing 32-byte waveform: ~850 cycles
+- Setting frequency: ~50 cycles
+- Setting volume: ~13SCC cartridge is inserted (any slot)
+  Solution 2: Try reading/writing $98AA and verify it masks to 4 bits
+  Solution 3: Some emulators require SCC cartridge image explicitly loaded
+  Solution 4: Check OpenMSX: Extensions → SCC Cartridge
+Recommendations:
+- Load waveforms once at startup or song change
+- Update frequencies/volumes every frame (60 Hz)
+- Avoid changing waveforms mid-frame (causes clicks)
+- Use channel 4 independently from channels 0-3 for flexibility
+
+Audio Quality:
+- SCC produces 8-bit audio at ~32 kHz effective sample rate
+- Audible quantization noise (characteristic "gritty" SCC sound)
+- No interpolation between samples (aliasing at high frequencies)
+- Harmonic content limited by 32-sample waveform
+
+================================================================================
+7. TROUBLESHOOTING
+================================================================================
+
+Problem: No sound from SCC
+  Solution 1: Verify SCC_Detect returned success
+  Solution 2: Check that $3F was written to $9000
+  Solution 3: Verify channels are enabled ($98AF register)
+  Solution 4: Check volumes are non-zero
+  Solution 5: Ensure waveform data is not all zeros
+
+Problem: SCC detection fails
+  Solution 1: Verify cartridge is in slot 2
+  Solution 2: Check that game ROM doesn't conflict with $9000-$9FFF
+  Solution 3: Try on real hardware (some emulators vary)
+
+Problem: Distorted/glitchy sound
+  Solution 1: Don't change waveforms mid-note (causes click)
+  Solution 2: Verify waveform data is properly signed (-128 to +127)
+  Solution 3: Chec3 and 4 sound identical
+  Solution: This is correct! Channels 3 and 4 SHARE waveform on standard SCC
+  Workaround 1: Use channels 0-2 for unique timbres
+  Workaround 2: Use channels 3+4 for harmony (same sound, different notes)
+  Workaround 3: Change waveforms dynamicallyrequency
+  Solution 2: Reuse PSG note constants (same formula)
+  Solution 3: Check high byte is masked to 4 bits
+
+Problem: Channels don't sound different
+  Solution 1: Remember channels 0-3 share waveform memory
+  Solution 2: Use channel 4 for independent timbre
+  Solution 3: Change waveforms between notes if needed
+
+Problem: Clicking when starting notes
+  Solution 1: Set volume to 0, update frequency, then ramp up volume
+  Solution 2: Ensure waveform starts/ends near zero crossing
+  Solution 3: Use short fade-in (2-3 frames)
+
+================================================================================
+8. VERSION HISTORY
+================================================================================
+
+Version 1.0 (2026)
+  - Initial specification
+  - Hardware reference and memory map
+  - API function definitions
+  - Waveform format documentation
+  - PSG comparison and integration notes
+
+================================================================================

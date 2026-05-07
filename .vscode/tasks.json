@@ -1,0 +1,18 @@
+{
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "label": "Build and Run MSX",
+            "type": "shell",
+            "command": "java -jar tools/glass-0.6.jar -L src/list.txt -I src src/main.asm build/birdyflap.rom ; if ($?) { ../openmsx -carta build/birdyflap.rom -romtype KonamiSCC }",
+            "group": {
+                "kind": "build",
+                "isDefault": true
+            },
+            "presentation": {
+                "reveal": "always",
+                "panel": "shared"
+            }
+        }
+    ]
+}
