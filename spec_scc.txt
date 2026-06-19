@@ -25,11 +25,9 @@ Key Features:
 
 Found in Konami Games:
 - Gradius 2 (Nemesis 2)
-- Metal Gear
+- Metal Gear 2
 - Space Manbow
 - King's Valley 2
-- Snatcher
-- SD Snatcher
 
 Hardware Note:
 The SCC is embedded in Konami game cartridges and appears in the cartridge

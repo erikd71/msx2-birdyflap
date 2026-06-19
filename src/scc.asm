@@ -87,7 +87,7 @@ SCC_AutoFreq_Speed          equ SCC_RAM_BASE + 87    ; 5 bytes: step size per fr
 ;
 ; Input:  None
 ; Output: None
-; Preserves: BC, DE, HL
+; Preserves: AF, BC, HL
 ; ==============================================================================
 SCC_Init:
     push af

@@ -109,10 +109,10 @@ SoundString_SCC_2_Chords_Chorus:
     SCC_CH_2_AUTO_MORPH     WAVE_SINSAW, 1
     SCC_CH_3_AUTO_MORPH     WAVE_SINSAW, 1
     SCC_CH_4_AUTO_MORPH     WAVE_SINSAW, 1
-    SCC_CH_2_AUTO_VOL       4, 10
-    SCC_CH_3_AUTO_VOL       4, 10
-    SCC_CH_4_AUTO_VOL       4, 10
-    SCC_CH_5_AUTO_VOL       4, 10
+    SCC_CH_2_AUTO_VOL       3, 10
+    SCC_CH_3_AUTO_VOL       3, 10
+    SCC_CH_4_AUTO_VOL       3, 10
+    SCC_CH_5_AUTO_VOL       3, 10
     _CALL SoundString_bar
     SCC_CH_2_WAVE           WAVE_SINSAW2
     SCC_CH_3_WAVE           WAVE_SINSAW2
@@ -124,10 +124,10 @@ SoundString_SCC_2_Chords_Chorus:
     SCC_CH_2_AUTO_MORPH     WAVE_SINSAW, 1
     SCC_CH_3_AUTO_MORPH     WAVE_SINSAW, 1
     SCC_CH_4_AUTO_MORPH     WAVE_SINSAW, 1
-    SCC_CH_2_AUTO_VOL       4, 10
-    SCC_CH_3_AUTO_VOL       4, 10
-    SCC_CH_4_AUTO_VOL       4, 10
-    SCC_CH_5_AUTO_VOL       4, 10
+    SCC_CH_2_AUTO_VOL       3, 10
+    SCC_CH_3_AUTO_VOL       3, 10
+    SCC_CH_4_AUTO_VOL       3, 10
+    SCC_CH_5_AUTO_VOL       3, 10
     _FRAMES 36
     _FRAMES 36
     SCC_CH_2_WAVE           WAVE_SINSAW2
@@ -140,10 +140,10 @@ SoundString_SCC_2_Chords_Chorus:
     SCC_CH_2_AUTO_MORPH     WAVE_SINSAW, 1
     SCC_CH_3_AUTO_MORPH     WAVE_SINSAW, 1
     SCC_CH_4_AUTO_MORPH     WAVE_SINSAW, 1
-    SCC_CH_2_AUTO_VOL       4, 10
-    SCC_CH_3_AUTO_VOL       4, 10
-    SCC_CH_4_AUTO_VOL       4, 10
-    SCC_CH_5_AUTO_VOL       4, 10
+    SCC_CH_2_AUTO_VOL       3, 10
+    SCC_CH_3_AUTO_VOL       3, 10
+    SCC_CH_4_AUTO_VOL       3, 10
+    SCC_CH_5_AUTO_VOL       3, 10
     _FRAMES 36
     _FRAMES 36
     SCC_CH_2_WAVE           WAVE_SINSAW2
@@ -156,10 +156,10 @@ SoundString_SCC_2_Chords_Chorus:
     SCC_CH_2_AUTO_MORPH     WAVE_SINSAW, 1
     SCC_CH_3_AUTO_MORPH     WAVE_SINSAW, 1
     SCC_CH_4_AUTO_MORPH     WAVE_SINSAW, 1
-    SCC_CH_2_AUTO_VOL       4, 10
-    SCC_CH_3_AUTO_VOL       4, 10
-    SCC_CH_4_AUTO_VOL       4, 10
-    SCC_CH_5_AUTO_VOL       4, 10
+    SCC_CH_2_AUTO_VOL       3, 10
+    SCC_CH_3_AUTO_VOL       3, 10
+    SCC_CH_4_AUTO_VOL       3, 10
+    SCC_CH_5_AUTO_VOL       3, 10
     _CALL SoundString_bar
     SCC_CH_2_WAVE           WAVE_SINSAW2
     SCC_CH_3_WAVE           WAVE_SINSAW2
@@ -171,10 +171,10 @@ SoundString_SCC_2_Chords_Chorus:
     SCC_CH_2_AUTO_MORPH     WAVE_SINSAW, 1
     SCC_CH_3_AUTO_MORPH     WAVE_SINSAW, 1
     SCC_CH_4_AUTO_MORPH     WAVE_SINSAW, 1
-    SCC_CH_2_AUTO_VOL       4, 10
-    SCC_CH_3_AUTO_VOL       4, 10
-    SCC_CH_4_AUTO_VOL       4, 10
-    SCC_CH_5_AUTO_VOL       4, 10
+    SCC_CH_2_AUTO_VOL       3, 10
+    SCC_CH_3_AUTO_VOL       3, 10
+    SCC_CH_4_AUTO_VOL       3, 10
+    SCC_CH_5_AUTO_VOL       3, 10
     _FRAMES 36
     _FRAMES 36
     _FRAMES 18
@@ -194,10 +194,10 @@ SoundString_SCC_2_Chords_Chorus:
     SCC_CH_2_AUTO_MORPH     WAVE_SINSAW, 1
     SCC_CH_3_AUTO_MORPH     WAVE_SINSAW, 1
     SCC_CH_4_AUTO_MORPH     WAVE_SINSAW, 1
-    SCC_CH_2_AUTO_VOL       4, 10
-    SCC_CH_3_AUTO_VOL       4, 10
-    SCC_CH_4_AUTO_VOL       4, 10
-    SCC_CH_5_AUTO_VOL       4, 10
+    SCC_CH_2_AUTO_VOL       3, 10
+    SCC_CH_3_AUTO_VOL       3, 10
+    SCC_CH_4_AUTO_VOL       3, 10
+    SCC_CH_5_AUTO_VOL       3, 10
     _CALL SoundString_bar
     SCC_CH_2_WAVE           WAVE_SINSAW2
     SCC_CH_3_WAVE           WAVE_SINSAW2
@@ -209,10 +209,10 @@ SoundString_SCC_2_Chords_Chorus:
     SCC_CH_2_AUTO_MORPH     WAVE_SINSAW, 1
     SCC_CH_3_AUTO_MORPH     WAVE_SINSAW, 1
     SCC_CH_4_AUTO_MORPH     WAVE_SINSAW, 1
-    SCC_CH_2_AUTO_VOL       4, 10
-    SCC_CH_3_AUTO_VOL       4, 10
-    SCC_CH_4_AUTO_VOL       4, 10
-    SCC_CH_5_AUTO_VOL       4, 10
+    SCC_CH_2_AUTO_VOL       3, 10
+    SCC_CH_3_AUTO_VOL       3, 10
+    SCC_CH_4_AUTO_VOL       3, 10
+    SCC_CH_5_AUTO_VOL       3, 10
     _FRAMES 36
     _FRAMES 36
     SCC_CH_2_WAVE           WAVE_SINSAW2
@@ -225,10 +225,10 @@ SoundString_SCC_2_Chords_Chorus:
     SCC_CH_2_AUTO_MORPH     WAVE_SINSAW, 1
     SCC_CH_3_AUTO_MORPH     WAVE_SINSAW, 1
     SCC_CH_4_AUTO_MORPH     WAVE_SINSAW, 1
-    SCC_CH_2_AUTO_VOL       4, 10
-    SCC_CH_3_AUTO_VOL       4, 10
-    SCC_CH_4_AUTO_VOL       4, 10
-    SCC_CH_5_AUTO_VOL       4, 10
+    SCC_CH_2_AUTO_VOL       3, 10
+    SCC_CH_3_AUTO_VOL       3, 10
+    SCC_CH_4_AUTO_VOL       3, 10
+    SCC_CH_5_AUTO_VOL       3, 10
     _FRAMES 36
     _FRAMES 36
     SCC_CH_2_WAVE           WAVE_SINSAW2
@@ -241,10 +241,10 @@ SoundString_SCC_2_Chords_Chorus:
     SCC_CH_2_AUTO_MORPH     WAVE_SINSAW, 1
     SCC_CH_3_AUTO_MORPH     WAVE_SINSAW, 1
     SCC_CH_4_AUTO_MORPH     WAVE_SINSAW, 1
-    SCC_CH_2_AUTO_VOL       4, 10
-    SCC_CH_3_AUTO_VOL       4, 10
-    SCC_CH_4_AUTO_VOL       4, 10
-    SCC_CH_5_AUTO_VOL       4, 10
+    SCC_CH_2_AUTO_VOL       3, 10
+    SCC_CH_3_AUTO_VOL       3, 10
+    SCC_CH_4_AUTO_VOL       3, 10
+    SCC_CH_5_AUTO_VOL       3, 10
     _CALL SoundString_bar
     _CALL SoundString_bar
 
